@@ -1,0 +1,75 @@
+defaults:
+  - _self_
+
+hydra:
+  output_subdir: null
+  job:
+    chdir: false
+
+# Logging
+wandb_logging: true
+wandb_tag: "distribution_policy_mvp"
+wandb_group: null
+log_path: "/root/rl/logs"
+
+# Training
+seed: 42
+n_envs: 2               # 2 parallel envs when real SLAM is active (≈300 MB RAM each)
+total_timesteps: 1000000 # I * T * N total environment steps
+val_interval: 10         # run validation every N policy updates
+
+# Dataset — bag loaders read ROS2 .db3 files directly (no extraction needed)
+dataset_name: "EuRoC_bag"
+dataset_dir: "/root/datasets/EuRoC"
+val_dataset_dir: "/root/datasets/EuRoC"
+# Sequences used for training and validation (list of sequence names)
+train_sequences:
+  - MH_01
+  - MH_02
+  - MH_03
+  - V1_01
+  - V1_02
+val_sequences:
+  - MH_04
+  - V1_03
+
+# ORB-SLAM3 core library paths (inside Docker container)
+slam:
+  backend: "native"          # "mock" for simulation without the C++ backend
+  allow_simulated_actions: false
+  vocab_path:  "/root/ORB_SLAM3-dev/Vocabulary/ORBvoc.txt"
+  config_path: "/root/ORB_SLAM3-dev/Examples/Monocular/EuRoC.yaml"
+
+# DSLAM / environment configuration
+dslam:
+  latency_ms: 20.0        # constant network latency (MVP: not modelled dynamically)
+  max_latency_ms: 200.0
+  worker_available_prob: 0.8   # probability that remote worker is available each step
+  max_queue_len: 20
+  max_ram_mb: 4096.0
+  obs_dim: 12             # size of the observation vector
+
+# Reward weights
+reward:
+  lambda_cpu: 0.3
+  lambda_latency: 0.3
+  lambda_tracking: 0.4
+  tracking_loss_penalty: -2.0
+
+# PPO agent hyperparameters
+agent:
+  n_steps: 250            # T timesteps per rollout (per env)
+  n_epochs: 10
+  batch_size: 500         # n_envs * n_steps
+  gamma: 0.6              # small discount horizon (per rl_vo)
+  gae_lambda: 0.95
+  learning_rate: 3.0e-4
+  clip_range: 0.2
+  ent_coef: 0.01
+  vf_coef: 0.5
+  max_grad_norm: 0.5
+  # MLP architecture for both policy (pi) and value (vf) heads
+  net_arch:
+    pi: [128, 128]
+    vf: [128, 128]
+  activation_fn: "tanh"   # "tanh" or "relu"

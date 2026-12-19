@@ -30,6 +30,7 @@
 #include "GeometricTools.h"
 
 #include <iostream>
+#include <stdexcept>
 
 #include <thread>
 #include <mutex>
@@ -109,7 +110,7 @@ Tracking::Tracking(System *pSys, ORBVocabulary* pVoc, FrameDrawer *pFrameDrawer,
     std::uniform_int_distribution<unsigned long int> dist(500, 2500);
 
     nConnLostFrame = dist(gen);
-    std::cout << "Connection will be lost at farme=" << nConnLostFrame << std::endl;
+    std::cout << "Candidate frame for simulated worker loss=" << nConnLostFrame << std::endl;
 
     
     vector<GeometricCamera*> vpCams = mpAtlas->GetAllCameras();
@@ -217,9 +218,9 @@ void Tracking::LocalMapStats2File()
     f.open(mpSystem->mStrSaveToPath + "stats/" + fileName);
     f << fixed << setprecision(6);
     f << "#LBA time[ms], KF opt[#], KF fixed[#], MP[#], Edges[#]" << endl;
-    for(int i=0; i<mpLocalMapper->vdLBASync_ms.size(); ++i)
+    for(size_t i=0; i<mpLocalMapper->vdLBA_ms.size(); ++i)
     {
-        f << mpLocalMapper->vdLBASync_ms[i] << "," << mpLocalMapper->vnLBA_KFopt[i] << ","
+        f << mpLocalMapper->vdLBA_ms[i] << "," << mpLocalMapper->vnLBA_KFopt[i] << ","
           << mpLocalMapper->vnLBA_KFfixed[i] << "," << mpLocalMapper->vnLBA_MPs[i] << ","
           << mpLocalMapper->vnLBA_edges[i] << endl;
     }
@@ -1990,7 +1991,8 @@ void Tracking::Track()
         double timePosePred=0;
 #endif
 
-        if(!mbWorkersRemoved && nConnLostFrame <= mCurrentFrame.mnId)
+        if(ShouldSimulateWorkerLoss(distributor_.get(), mbWorkersRemoved,
+                                   nConnLostFrame, mCurrentFrame.mnId))
         {
             std::cout << "removing workers at frame=" << mCurrentFrame.mnId << ", target frame=" << nConnLostFrame<< std::endl;
             distributor_->RemoveWorker(2);
@@ -4789,6 +4791,13 @@ void Tracking::Reset(bool bLocMap)
 void Tracking::ResetActiveMap(bool bLocMap, long int mapId)
 {
     Verbose::PrintMess("Active map Reseting", Verbose::VERBOSITY_NORMAL);
+    Map* pMap = mpAtlas->GetCurrentMap();
+    if (!pMap || mapId < -1 ||
+        (mapId >= 0 && pMap->GetId() != static_cast<unsigned long>(mapId)))
+        throw std::runtime_error("Reset requested for a non-active map");
+    if (distributor_)
+        distributor_->BeforeActiveMapReset(pMap->GetId());
+
     if(mpViewer)
     {
         mpViewer->RequestStop();
@@ -4797,31 +4806,44 @@ void Tracking::ResetActiveMap(bool bLocMap, long int mapId)
     }
     
 
-    Map* pMap = static_cast<Map*>(NULL);
-    if(mapId == -1)
-      pMap = mpAtlas->GetCurrentMap();
-    else if(mapId >= 0) {
-      std::vector<Map*> mvpAllMaps = mpAtlas->GetAllMaps();
-
-      for(const auto& pM : mvpAllMaps) {
-        if (pM->GetId() == mapId) {
-          pMap = pM;
-          break;
+    // Loop closing can wait for local mapping to stop. Pause it first.
+    Verbose::PrintMess("Reseting Loop Closing...", Verbose::VERBOSITY_NORMAL);
+    mpLoopClosing->RequestResetActiveMap(pMap);
+    struct ActiveMapResetGuard
+    {
+        LocalMapping* mapper;
+        LoopClosing* loop_closer;
+        void Finish()
+        {
+            if (mapper)
+            {
+                mapper->FinishResetActiveMap();
+                mapper = nullptr;
+            }
+            if (loop_closer)
+            {
+                loop_closer->FinishResetActiveMap();
+                loop_closer = nullptr;
+            }
         }
-      }
-    }
+        ~ActiveMapResetGuard()
+        {
+            Finish();
+        }
+    } reset_guard{nullptr, mpLoopClosing};
+
+    mpLoopClosing->StopGBA();
 
     if (!bLocMap)
     {
         Verbose::PrintMess("Reseting Local Mapper...", Verbose::VERBOSITY_NORMAL);
         mpLocalMapper->RequestResetActiveMap(pMap);
+        reset_guard.mapper = mpLocalMapper;
         //Verbose::PrintMess("done", Verbose::VERBOSITY_NORMAL);
     }
 
-    // Reset Loop Closing
-    Verbose::PrintMess("Reseting Loop Closing...", Verbose::VERBOSITY_NORMAL);
-    mpLoopClosing->RequestResetActiveMap(pMap);
-    //Verbose::PrintMess("done", Verbose::VERBOSITY_NORMAL);
+    if (distributor_)
+        distributor_->OnActiveMapResetQuiesced(pMap->GetId());
 
     // Clear BoW Database
     Verbose::PrintMess("Reseting Database", Verbose::VERBOSITY_NORMAL);
@@ -4829,7 +4851,7 @@ void Tracking::ResetActiveMap(bool bLocMap, long int mapId)
     //Verbose::PrintMess("done", Verbose::VERBOSITY_NORMAL);
 
     // Clear Map (this erase MapPoints and KeyFrames)
-    mpAtlas->clearMap();
+    mpAtlas->clearMap(pMap);
 
 
     //KeyFrame::nNextId = mpAtlas->GetLastInitKFid();
@@ -4887,6 +4909,10 @@ void Tracking::ResetActiveMap(bool bLocMap, long int mapId)
 
     if(mpViewer)
         mpViewer->Release();
+
+    reset_guard.Finish();
+    if (distributor_)
+        distributor_->AfterActiveMapReset(pMap->GetId());
 
     //Verbose::PrintMess("   End reseting! ", Verbose::VERBOSITY_NORMAL);
 }

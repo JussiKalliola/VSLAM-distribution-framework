@@ -3,6 +3,7 @@
 #include "../Converter/Converter.hpp"
 #include "../Converter/KeyFrameConverter.hpp"
 #include "System.h"
+#include <cstdint>
 #include <mutex>
 #include <stdlib.h>
 
@@ -190,6 +191,8 @@ protected:
   std::mutex finish_mutex_;
 
 private:
+  ORB_SLAM3::Map *ResolveIncomingMap(std::uint64_t map_id);
+
   // ORB-SLAM3 components used to reconstruct and apply incoming messages.
   ORB_SLAM3::System *orb_slam_system_;
   ORB_SLAM3::Tracking *orb_slam_tracker_;

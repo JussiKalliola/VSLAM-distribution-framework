@@ -115,6 +115,27 @@ target_link_libraries(mono
   -lboost_serialization
 )
 
+include(CTest)
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(observer_handoff_test test/observer_handoff_test.cpp)
+  ament_target_dependencies(observer_handoff_test rclcpp sensor_msgs std_msgs
+    omnetpp_interfaces orbslam3_interfaces cv_bridge ORB_SLAM3 Sophus Pangolin)
+  target_link_libraries(observer_handoff_test slam_distributor slam_wrapper
+    -lboost_serialization)
+  add_test(NAME observer_handoff_test COMMAND observer_handoff_test)
+  add_executable(reset_epoch_test test/reset_epoch_test.cpp)
+  ament_target_dependencies(reset_epoch_test rclcpp sensor_msgs std_msgs
+    omnetpp_interfaces orbslam3_interfaces cv_bridge ORB_SLAM3 Sophus Pangolin)
+  target_link_libraries(reset_epoch_test slam_distributor slam_wrapper
+    -lboost_serialization)
+  add_test(NAME reset_epoch_test COMMAND reset_epoch_test)
+  add_test(NAME reset_commit_timeout_test
+    COMMAND reset_epoch_test --commit-timeout)
+  set_tests_properties(reset_epoch_test reset_commit_timeout_test
+    PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
 #orbslam3_interfaces
 
 install(TARGETS slam_wrapper mono  slam_distributor #slam_distributor2 

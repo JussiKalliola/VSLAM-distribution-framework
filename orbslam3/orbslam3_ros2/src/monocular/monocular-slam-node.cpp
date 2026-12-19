@@ -2,6 +2,7 @@
 
 #include <opencv2/core/core.hpp>
 #include <rmw/qos_profiles.h>
+#include <cstdlib>
 #include <thread>
 
 using std::placeholders::_1;
@@ -41,6 +42,13 @@ MonocularSlamNode::MonocularSlamNode(ORB_SLAM3::System *pSLAM,
       mstrCameraTopic, 10,
       // rclcpp::QoS(1).best_effort().durability_volatile(),
       std::bind(&MonocularSlamNode::GrabImage, this, std::placeholders::_1));
+
+  const char *rl_enabled = std::getenv("DSLAM_RL_FRAME_ACK");
+  if (rl_enabled && std::string(rl_enabled) == "1") {
+    rl_frame_result_publisher_ =
+        this->create_publisher<orbslam3_interfaces::msg::RlFrameResult>(
+            "/rl/frame_result", rclcpp::QoS(10).reliable());
+  }
 
   /* Worker node */
   // rclcpp::QoS qosLatching = rclcpp::QoS(rclcpp::KeepLast(10));
@@ -142,6 +150,9 @@ void MonocularSlamNode::timer_callback() {
   if (curIm.empty())
     return;
 
+  SlamWrapperNode::StateOperation tracking_operation;
+  if (!slam_node_->TryBeginTrackingOperation(&tracking_operation))
+    throw std::runtime_error("Cannot track an image during active-map reset");
   m_SLAM->TrackMonocular(curIm, Utility::StampToSec(curStamp));
 
   std::chrono::steady_clock::time_point time_End =
@@ -275,7 +286,36 @@ void MonocularSlamNode::GrabImage(const ImageMsg::SharedPtr msg) {
   //    std::string("asd"));
   // t1.join();
 
-  m_SLAM->TrackMonocular(im, Utility::StampToSec(msg->header.stamp));
+  SlamWrapperNode::StateOperation tracking_operation;
+  if (!slam_node_->TryBeginTrackingOperation(&tracking_operation))
+    throw std::runtime_error("Cannot track an image during active-map reset");
+  if (!rl_frame_result_publisher_) {
+    m_SLAM->TrackMonocular(im, Utility::StampToSec(msg->header.stamp));
+    return;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  const Sophus::SE3f camera_from_world =
+      m_SLAM->TrackMonocular(im, Utility::StampToSec(msg->header.stamp));
+  orbslam3_interfaces::msg::RlFrameResult result;
+  result.header = msg->header;
+  result.tracking_state = m_SLAM->GetTrackingState();
+  result.pose_valid = result.tracking_state == ORB_SLAM3::Tracking::OK;
+  if (result.pose_valid) {
+    const Sophus::SE3f world_from_camera = camera_from_world.inverse();
+    const auto position = world_from_camera.translation();
+    const auto orientation = world_from_camera.unit_quaternion();
+    result.camera_pose.position.x = position.x();
+    result.camera_pose.position.y = position.y();
+    result.camera_pose.position.z = position.z();
+    result.camera_pose.orientation.x = orientation.x();
+    result.camera_pose.orientation.y = orientation.y();
+    result.camera_pose.orientation.z = orientation.z();
+    result.camera_pose.orientation.w = orientation.w();
+  }
+  result.tracking_time_ms =
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - start).count();
+  rl_frame_result_publisher_->publish(result);
 
   // End of timer
   // std::chrono::steady_clock::time_point time_End =

@@ -24,6 +24,8 @@
 #include "Pinhole.h"
 #include "KannalaBrandt8.h"
 
+#include <stdexcept>
+
 namespace ORB_SLAM3
 {
 
@@ -298,6 +300,14 @@ int Atlas::CountMaps()
 void Atlas::clearMap()
 {
     unique_lock<mutex> lock(mMutexAtlas);
+    mpCurrentMap->clear();
+}
+
+void Atlas::clearMap(Map* expectedMap)
+{
+    unique_lock<mutex> lock(mMutexAtlas);
+    if (!expectedMap || mpCurrentMap != expectedMap)
+        throw std::runtime_error("Active map changed during reset");
     mpCurrentMap->clear();
 }
 

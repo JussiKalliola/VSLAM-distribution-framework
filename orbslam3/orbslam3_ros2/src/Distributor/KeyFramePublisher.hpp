@@ -133,6 +133,9 @@ protected:
    */
   void ProcessNewKeyFrame();
 
+  bool TakeNextKeyFrame(ORB_SLAM3::KeyFrame *&key_frame,
+                        std::set<std::string> &map_point_ids);
+
   std::set<std::string> updated_map_points_;
 
   std::list<ORB_SLAM3::KeyFrame *> key_frame_queue_;

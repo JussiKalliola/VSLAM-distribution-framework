@@ -49,17 +49,18 @@ bool sortByVal(const pair<MapPoint*, int> &a, const pair<MapPoint*, int> &b)
     return (a.second < b.second);
 }
 
-void Optimizer::GlobalBundleAdjustemnt(Map* pMap, int nIterations, bool* pbStopFlag, const unsigned long nLoopKF, const bool bRobust)
+void Optimizer::GlobalBundleAdjustemnt(Map* pMap, int nIterations, bool* pbStopFlag, const unsigned long nLoopKF, const bool bRobust, const std::atomic<bool>* atomicStopFlag)
 {
     vector<KeyFrame*> vpKFs = pMap->GetAllKeyFrames();
     vector<MapPoint*> vpMP = pMap->GetAllMapPoints();
     std::cout << " ================= Starting GlobalBundleAdjustemnt w/ MPs=" << vpMP.size() << ", KFs=" << vpKFs.size() << " ================= " << std::endl;
-    BundleAdjustment(vpKFs,vpMP,nIterations,pbStopFlag, nLoopKF, bRobust);
+    BundleAdjustment(vpKFs,vpMP,nIterations,pbStopFlag, nLoopKF, bRobust,
+                     atomicStopFlag);
 }
 
 
 void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<MapPoint *> &vpMP,
-                                 int nIterations, bool* pbStopFlag, const unsigned long nLoopKF, const bool bRobust)
+                                 int nIterations, bool* pbStopFlag, const unsigned long nLoopKF, const bool bRobust, const std::atomic<bool>* atomicStopFlag)
 {
     vector<bool> vbNotIncludedMP;
     vbNotIncludedMP.resize(vpMP.size());
@@ -79,6 +80,8 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
 
     if(pbStopFlag)
         optimizer.setForceStopFlag(pbStopFlag);
+    if(atomicStopFlag)
+        optimizer.setAtomicForceStopFlag(atomicStopFlag);
 
     long unsigned int maxKFid = 0;
 
@@ -303,6 +306,8 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
     optimizer.setVerbose(true);
     optimizer.initializeOptimization();
     optimizer.optimize(nIterations);
+    if(atomicStopFlag && atomicStopFlag->load())
+        return;
     Verbose::PrintMess("BA: End of the optimization", Verbose::VERBOSITY_NORMAL);
 
     // Recover optimized data
@@ -434,7 +439,7 @@ void Optimizer::BundleAdjustment(const vector<KeyFrame *> &vpKFs, const vector<M
     std::cout << " =========== updated KFs=" << pMap->GetUpdatedKFIds().size() << ", MPs=" << pMap->GetUpdatedMPIds().size() << " =========== "<< std::endl;
 }
 
-void Optimizer::FullInertialBA(Map *pMap, int its, const bool bFixLocal, const long unsigned int nLoopId, bool *pbStopFlag, bool bInit, float priorG, float priorA, Eigen::VectorXd *vSingVal, bool *bHess)
+void Optimizer::FullInertialBA(Map *pMap, int its, const bool bFixLocal, const long unsigned int nLoopId, bool *pbStopFlag, bool bInit, float priorG, float priorA, Eigen::VectorXd *vSingVal, bool *bHess, const std::atomic<bool>* atomicStopFlag)
 {
     long unsigned int maxKFid = pMap->GetMaxKFid();
     const vector<KeyFrame*> vpKFs = pMap->GetAllKeyFrames();
@@ -455,6 +460,8 @@ void Optimizer::FullInertialBA(Map *pMap, int its, const bool bFixLocal, const l
 
     if(pbStopFlag)
         optimizer.setForceStopFlag(pbStopFlag);
+    if(atomicStopFlag)
+        optimizer.setAtomicForceStopFlag(atomicStopFlag);
 
     int nNonFixed = 0;
 
@@ -763,13 +770,15 @@ void Optimizer::FullInertialBA(Map *pMap, int its, const bool bFixLocal, const l
         }
     }
 
-    if(pbStopFlag)
-        if(*pbStopFlag)
-            return;
+    if((pbStopFlag && *pbStopFlag) ||
+       (atomicStopFlag && atomicStopFlag->load()))
+        return;
 
 
     optimizer.initializeOptimization();
     optimizer.optimize(its);
+    if(atomicStopFlag && atomicStopFlag->load())
+        return;
 
 
     // Recover optimized data

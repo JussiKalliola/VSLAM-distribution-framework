@@ -114,6 +114,7 @@ public:
     int CountMaps();
 
     void clearMap();
+    void clearMap(Map* expectedMap);
 
     void AddMap(Map* pMap);
     void ReplaceMap(Map* pMap);

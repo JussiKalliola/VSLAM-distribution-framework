@@ -122,6 +122,7 @@ if [ "$TARGET_BUILD" == "dev" ]; then
   params+=(-v $ROOT_DIR/ros_ws/:/root/colcon_ws)
   params+=(-v $ROOT_DIR/orbslam3/:/root/colcon_ws/src) 
   params+=(-v $ROOT_DIR/thirdparty/ORB_SLAM3:/root/ORB_SLAM3-dev) 
+  params+=(-v $ROOT_DIR/rl:/root/rl)
 fi
 
 if [ "$USE_HUSARNET" == "1" ];

@@ -45,11 +45,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   DEPENDENCIES std_msgs builtin_interfaces
 )
 
-# Install headers
-install(DIRECTORY include/
-  DESTINATION include/omnetpp_interfaces/
-)
-
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)

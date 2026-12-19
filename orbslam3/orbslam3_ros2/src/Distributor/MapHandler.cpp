@@ -49,11 +49,17 @@ void MapHandler::Run() {
       // Hold Loop Closing until queued map and KeyFrame updates are drained.
       if (CheckPubGlobalMaps())
         ProcessNewPubGlobalMap();
-      if (!CheckSubGlobalMaps() && !CheckSubLocalMaps() &&
-          dslam_kf_subscriber_->KeyFrameUpdatesInQueue() == 0)
-        orb_slam_loop_closing_->AllowExcution(true);
-      else
-        orb_slam_loop_closing_->AllowExcution(false);
+      {
+        SlamWrapperNode::StateOperation state_operation;
+        if (dslam_node_->TryBeginStateOperation(
+                dslam_node_->CurrentResetEpoch(), &state_operation)) {
+          if (!CheckSubGlobalMaps() && !CheckSubLocalMaps() &&
+              dslam_kf_subscriber_->KeyFrameUpdatesInQueue() == 0)
+            orb_slam_loop_closing_->AllowExcution(true);
+          else
+            orb_slam_loop_closing_->AllowExcution(false);
+        }
+      }
 
       usleep(1000);
     } else {
@@ -68,9 +74,16 @@ void MapHandler::Run() {
 }
 
 void MapHandler::ProcessNewPubGlobalMap() {
+  SlamWrapperNode::StateOperation state_operation;
+  if (!dslam_node_->TryBeginStateOperation(
+          dslam_node_->CurrentResetEpoch(), &state_operation))
+    return;
+
   std::tuple<bool, bool, std::vector<unsigned long int>> atlas_update;
   {
     unique_lock<mutex> lock2(new_global_map_queue_);
+    if (orb_global_map_queue_.empty())
+      return;
     atlas_update = orb_global_map_queue_.front();
   }
 
@@ -261,6 +274,11 @@ void MapHandler::ProcessNewPubGlobalMap() {
 }
 
 void MapHandler::ProcessNewPubLocalMap() {
+  SlamWrapperNode::StateOperation state_operation;
+  if (!dslam_node_->TryBeginStateOperation(
+          dslam_node_->CurrentResetEpoch(), &state_operation))
+    return;
+
   ORB_SLAM3::Map *orb_slam_map = static_cast<ORB_SLAM3::Map *>(NULL);
   {
     unique_lock<mutex> lock2(new_map_mutex_);
@@ -411,6 +429,10 @@ void MapHandler::ProcessNewPubLocalMap() {
 }
 
 void MapHandler::ProcessNewSubGlobalMap() {
+  SlamWrapperNode::StateOperation state_operation;
+  if (!dslam_node_->TryBeginStateOperation(
+          dslam_node_->CurrentResetEpoch(), &state_operation))
+    return;
 
   int atlas_index = 0;
   orbslam3_interfaces::msg::Atlas::SharedPtr ros_atlas =
@@ -745,6 +767,11 @@ void MapHandler::ProcessNewSubGlobalMap() {
 }
 
 void MapHandler::ProcessNewSubLocalMap() {
+  SlamWrapperNode::StateOperation state_operation;
+  if (!dslam_node_->TryBeginStateOperation(
+          dslam_node_->CurrentResetEpoch(), &state_operation))
+    return;
+
   orbslam3_interfaces::msg::Map::SharedPtr ros_map =
       static_cast<orbslam3_interfaces::msg::Map::SharedPtr>(NULL);
   {
@@ -776,6 +803,7 @@ void MapHandler::ProcessNewSubLocalMap() {
               std::make_shared<orbslam3_interfaces::msg::KeyFrameUpdate>(
                   ros_kf_update_message);
           ros_kf_update->from_module_id = ros_map->from_module_id;
+              ros_kf_update->reset_epoch = ros_map->reset_epoch;
           dslam_kf_subscriber_->InsertNewKeyFrame(ros_kf_update);
         }
         new_ros_maps_.erase(new_ros_maps_.begin() + i);
@@ -965,6 +993,11 @@ void MapHandler::ProcessNewSubLocalMap() {
       }
     }
   }
+  to_orb_process_map_ms_.push_back(
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() -
+          start_time_to_orb_map_processing)
+          .count());
 }
 
 int MapHandler::GlobalMapsInQueue() {
@@ -1310,6 +1343,7 @@ void MapHandler::InsertNewSubGlobalMap(
       orbslam3_interfaces::msg::Map::SharedPtr ros_map =
           std::make_shared<orbslam3_interfaces::msg::Map>(
               ros_atlas->mp_current_map);
+      ros_map->reset_epoch = ros_atlas->reset_epoch;
 
       std::cout << "New Global Map (batch=" << ros_atlas->mn_batch_number
                 << "): KFs=" << ros_map->msp_keyframes.size()
@@ -1324,6 +1358,7 @@ void MapHandler::InsertNewSubGlobalMap(
             std::make_shared<orbslam3_interfaces::msg::KeyFrameUpdate>(
                 ros_kf_update_message);
         ros_kf_update->from_module_id = ros_atlas->from_module_id;
+            ros_kf_update->reset_epoch = ros_atlas->reset_epoch;
 
         dslam_kf_subscriber_->InsertNewKeyFrame(ros_kf_update);
       }
@@ -1421,12 +1456,14 @@ void MapHandler::UpdateFromOmnet(std::string msg_id, std::string data_type) {
     orbslam3_interfaces::msg::Map::SharedPtr ros_map =
         std::make_shared<orbslam3_interfaces::msg::Map>(
             ros_atlas->mp_current_map);
+    ros_map->reset_epoch = ros_atlas->reset_epoch;
     for (orbslam3_interfaces::msg::KeyFrameUpdate &ros_kf_update_message :
          ros_map->msp_keyframes) {
       orbslam3_interfaces::msg::KeyFrameUpdate::SharedPtr ros_kf_update =
           std::make_shared<orbslam3_interfaces::msg::KeyFrameUpdate>(
               ros_kf_update_message);
       ros_kf_update->from_module_id = ros_atlas->from_module_id;
+      ros_kf_update->reset_epoch = ros_atlas->reset_epoch;
       dslam_kf_subscriber_->InsertNewKeyFrame(ros_kf_update);
     }
 
@@ -1460,8 +1497,15 @@ void MapHandler::ResetQueue() {
     unique_lock<mutex> lock3(update_mutex_);
     updated_mp_ids_.clear();
     updated_local_kf_ids_.clear();
+    updated_global_kf_ids_.clear();
+    updated_global_mp_ids_.clear();
+    erased_kf_ids_.clear();
+    erased_mp_ids_.clear();
+    future_erase_kf_ids_.clear();
   }
 
+  map_pub_index_ = 0;
+  atlas_pub_index_ = 0;
   new_ros_maps_.clear();
   new_ros_map_ = std::shared_ptr<orbslam3_interfaces::msg::Map>(NULL);
   new_ros_global_maps_.clear();

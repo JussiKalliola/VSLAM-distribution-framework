@@ -1,0 +1,24 @@
+ipython
+numpy==1.26.4
+PyYAML
+gnupg
+# opencv-python is intentionally omitted: the container has OpenCV 4.2 built
+# from source in /usr/lib/python3/dist-packages/. Installing opencv-python
+# via pip overrides it with an ABI-incompatible wheel that breaks under NumPy 2.
+stable-baselines3
+hydra-core
+wandb
+tqdm
+scipy
+plotly
+SciencePlots
+pycryptodomex
+# RL framework
+torch
+torchvision
+gymnasium>=0.28
+tensorboard
+shimmy
+cloudpickle
+pybind11
+rosbags>=0.9

@@ -8,7 +8,7 @@
 #include "sys/times.h"
 #include "sys/types.h"
 
-Tracker::Tracker() {
+Tracker::Tracker() : is_finish_requested_(false), is_finished_(true) {
   FILE *file;
   struct tms time_sample;
   char line[128];

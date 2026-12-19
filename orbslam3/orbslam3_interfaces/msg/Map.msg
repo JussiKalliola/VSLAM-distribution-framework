@@ -2,6 +2,7 @@
 std_msgs/Header header
 
 # This is to identify messages between omnet and slam
+uint64 reset_epoch
 string omnet_id
 float64 send_time
 

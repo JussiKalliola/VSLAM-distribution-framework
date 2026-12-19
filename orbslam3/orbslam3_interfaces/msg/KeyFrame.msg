@@ -1,6 +1,7 @@
 std_msgs/Header header
 
 string system_id
+uint64 reset_epoch
 
 string omnet_id
 float64 send_time

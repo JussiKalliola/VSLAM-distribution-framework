@@ -3,6 +3,8 @@
 #/orbslam3/*
 /doxygen
 /ros_ws
+/rl/outputs/
+/rl/logs/
 
 .DS_Store
 /.vscode

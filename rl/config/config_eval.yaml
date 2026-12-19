@@ -1,0 +1,64 @@
+defaults:
+  - _self_
+
+hydra:
+  output_subdir: null
+  job:
+    chdir: false
+
+# Logging — disabled for evaluation runs
+wandb_logging: false
+wandb_tag: "eval"
+wandb_group: null
+log_path: "/root/rl/logs"
+
+# Evaluation uses a single environment
+seed: 0
+n_envs: 1
+total_timesteps: 0     # not used during eval
+val_interval: 1
+
+dataset_name: "EuRoC_bag"
+dataset_dir: "/root/datasets/EuRoC"
+val_dataset_dir: "/root/datasets/EuRoC"
+
+slam:
+  backend: "native"
+  vocab_path:  "/root/ORB_SLAM3-dev/Vocabulary/ORBvoc.txt"
+  config_path: "/root/ORB_SLAM3-dev/Examples/Monocular/EuRoC.yaml"
+
+eval_sequences:
+  - MH_04
+  - MH_05
+  - V1_03
+  - V2_03
+
+dslam:
+  latency_ms: 20.0
+  max_latency_ms: 200.0
+  worker_available_prob: 0.8
+  max_queue_len: 20
+  max_ram_mb: 4096.0
+  obs_dim: 12
+
+reward:
+  lambda_cpu: 0.3
+  lambda_latency: 0.3
+  lambda_tracking: 0.4
+  tracking_loss_penalty: -2.0
+
+agent:
+  n_steps: 250
+  n_epochs: 10
+  batch_size: 2000
+  gamma: 0.6
+  gae_lambda: 0.95
+  learning_rate: 3.0e-4
+  clip_range: 0.2
+  ent_coef: 0.01
+  vf_coef: 0.5
+  max_grad_norm: 0.5
+  net_arch:
+    pi: [128, 128]
+    vf: [128, 128]
+  activation_fn: "tanh"

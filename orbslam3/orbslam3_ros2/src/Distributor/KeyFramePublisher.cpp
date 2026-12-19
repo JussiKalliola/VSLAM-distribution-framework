@@ -22,10 +22,18 @@ void KeyFramePublisher::Run() {
         // Discard queued KeyFrames while local mapping is stopped rather than
         // publishing them during the pause.
       } else if (CheckNewKeyFrames() && orb_slam_local_mapping_->isStopped()) {
+        SlamWrapperNode::StateOperation state_operation;
+        if (!dslam_node_->TryBeginStateOperation(
+                dslam_node_->CurrentResetEpoch(), &state_operation)) {
+          usleep(1000);
+          continue;
+        }
         ORB_SLAM3::KeyFrame *orb_slam_kf =
             static_cast<ORB_SLAM3::KeyFrame *>(NULL);
         {
           unique_lock<mutex> lock(new_key_frame_mutex_);
+          if (key_frame_queue_.empty())
+            continue;
           orb_slam_kf = key_frame_queue_.front();
           key_frame_queue_.pop_front();
         }
@@ -55,13 +63,15 @@ void KeyFramePublisher::Run() {
 }
 
 void KeyFramePublisher::ProcessNewKeyFrame() {
+  SlamWrapperNode::StateOperation state_operation;
+  if (!dslam_node_->TryBeginStateOperation(
+          dslam_node_->CurrentResetEpoch(), &state_operation))
+    return;
+
   ORB_SLAM3::KeyFrame *orb_slam_kf = static_cast<ORB_SLAM3::KeyFrame *>(NULL);
-  {
-    // Pop the oldest item while holding the queue lock; serialize it afterward.
-    unique_lock<mutex> lock(new_key_frame_mutex_);
-    orb_slam_kf = key_frame_queue_.front();
-    key_frame_queue_.pop_front();
-  }
+  std::set<std::string> map_point_ids;
+  if (!TakeNextKeyFrame(orb_slam_kf, map_point_ids))
+    return;
 
   // Start timer for full kf processing time
   std::chrono::steady_clock::time_point start_time_to_ros_kf_processing =
@@ -109,7 +119,7 @@ void KeyFramePublisher::ProcessNewKeyFrame() {
     // Serialize the full KeyFrame and its staged MapPoint updates.
     orbslam3_interfaces::msg::KeyFrame::SharedPtr ros_kf =
         Converter::KeyFrameConverter::ORBSLAM3KeyFrameToROS(
-            orb_slam_kf, updated_map_points_, false);
+            orb_slam_kf, map_point_ids, false);
 
     // End time for orb to ros KF conversion
     std::chrono::steady_clock::time_point end_time_to_ros_kf_conv =
@@ -119,12 +129,6 @@ void KeyFramePublisher::ProcessNewKeyFrame() {
             end_time_to_ros_kf_conv - start_time_to_ros_kf_conv)
             .count();
     to_orb_kf_conversion_ms_.push_back(time_full_kf_conv);
-
-    {
-      unique_lock<mutex>(new_key_frame_mutex_);
-      // Do not attach these staged IDs to a later KeyFrame message.
-      updated_map_points_.clear();
-    }
 
     // The target is only needed to choose this publication path.
     orb_slam_kf->mnNextTarget = 0;
@@ -157,7 +161,7 @@ void KeyFramePublisher::ProcessNewKeyFrame() {
     orbslam3_interfaces::msg::KeyFrameUpdate ros_kf_update;
     ros_kf_update =
         Converter::KeyFrameConverter::ORBSLAM3KeyFrameToROSKeyFrameUpdate(
-            orb_slam_kf, updated_map_points_, erased_mp_ids, false);
+            orb_slam_kf, map_point_ids, erased_mp_ids, false);
 
     // End time for kf update conversion
     std::chrono::steady_clock::time_point end_time_to_ros_kf_update_conv =
@@ -185,6 +189,22 @@ void KeyFramePublisher::ProcessNewKeyFrame() {
             .count();
     to_ros_kf_processing_ms_.push_back(time_kf_update_processing);
   }
+}
+
+bool KeyFramePublisher::TakeNextKeyFrame(
+    ORB_SLAM3::KeyFrame *&key_frame, std::set<std::string> &map_point_ids) {
+  unique_lock<mutex> lock(new_key_frame_mutex_);
+  if (key_frame_queue_.empty())
+    return false;
+  key_frame = key_frame_queue_.front();
+  key_frame_queue_.pop_front();
+  if (key_frame->mnNextTarget == 2) {
+    map_point_ids.clear();
+    map_point_ids.swap(updated_map_points_);
+  } else {
+    map_point_ids = updated_map_points_;
+  }
+  return true;
 }
 
 int KeyFramePublisher::KeyFramesInQueue() {

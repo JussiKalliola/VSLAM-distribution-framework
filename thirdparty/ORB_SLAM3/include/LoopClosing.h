@@ -29,6 +29,8 @@
 #include "KeyFrameDatabase.h"
 
 #include <boost/algorithm/string.hpp>
+#include <atomic>
+#include <condition_variable>
 #include <thread>
 #include <mutex>
 #include "Thirdparty/g2o/g2o/types/types_seven_dof_expmap.h"
@@ -66,9 +68,11 @@ public:
 
     void RequestReset();
     void RequestResetActiveMap(Map* pMap);
+    void FinishResetActiveMap();
 
     // This function will run in a separate thread
-    void RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoopKF);
+    void RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoopKF,
+                                   unsigned long generation);
 
     bool isRunningGBA(){
         unique_lock<std::mutex> lock(mMutexGBA);
@@ -167,10 +171,14 @@ protected:
     void CheckObservations(set<KeyFrame*> &spKFsMap1, set<KeyFrame*> &spKFsMap2);
 
     void ResetIfRequested();
+    void StartGlobalBundleAdjustment(Map* pMap, unsigned long keyframeId);
     bool mbResetRequested;
     bool mbResetActiveMapRequested;
+    bool mbActiveMapResetInProgress = false;
+    bool mbActiveMapResetHoldingWorker = false;
     Map* mpMapToReset;
     std::mutex mMutexReset;
+    std::condition_variable mResetCondition;
 
     bool CheckFinish();
     void SetFinish();
@@ -242,15 +250,16 @@ protected:
     // Variables related to Global Bundle Adjustment
     bool mbRunningGBA;
     bool mbFinishedGBA;
-    bool mbStopGBA;
+    std::atomic<bool> mbStopGBA;
     std::mutex mMutexGBA;
+    std::mutex mMutexGBAThread;
     std::thread* mpThreadGBA;
 
     // Fix scale in the stereo/RGB-D case
     bool mbFixScale;
 
 
-    bool mnFullBAIdx;
+    unsigned long mnFullBAIdx;
 
 
 

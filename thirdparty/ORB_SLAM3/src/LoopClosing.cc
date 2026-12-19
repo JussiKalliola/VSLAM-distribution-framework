@@ -1130,16 +1130,7 @@ void LoopClosing::CorrectLoop()
     if(isRunningGBA())
     {
         cout << "Stoping Global Bundle Adjustment...";
-        unique_lock<mutex> lock(mMutexGBA);
-        mbStopGBA = true;
-
-        mnFullBAIdx++;
-
-        if(mpThreadGBA)
-        {
-            mpThreadGBA->detach();
-            delete mpThreadGBA;
-        }
+        StopGBA();
         cout << "  Done!!" << endl;
     }
 
@@ -1369,13 +1360,10 @@ void LoopClosing::CorrectLoop()
     // Launch a new thread to perform Global Bundle Adjustment (Only if few keyframes, if not it would take too much time)
     if(!pLoopMap->isImuInitialized() || (pLoopMap->KeyFramesInMap()<200 && mpAtlas->CountMaps()==1))
     {
-        mbRunningGBA = true;
-        mbFinishedGBA = false;
-        mbStopGBA = false;
         mnCorrectionGBA = mnNumCorrection;
 
         //Verbose::PrintMess("      Thread3=LoopClosing::CorrectLoop : new thread to perform Global BA;", Verbose::VERBOSITY_NORMAL);
-        mpThreadGBA = new thread(&LoopClosing::RunGlobalBundleAdjustment, this, pLoopMap, mpCurrentKF->mnId);
+        StartGlobalBundleAdjustment(pLoopMap, mpCurrentKF->mnId);
     }
 
     // Loop closed. Release Local Mapping.
@@ -1404,16 +1392,7 @@ void LoopClosing::MergeLocal()
     if(isRunningGBA())
     {
         //Verbose::PrintMess("      Thread3=LoopClosing::MergeLocal : IF Global BA is running, abort it;", Verbose::VERBOSITY_NORMAL);
-        unique_lock<mutex> lock(mMutexGBA);
-        mbStopGBA = true;
-
-        mnFullBAIdx++;
-
-        if(mpThreadGBA)
-        {
-            mpThreadGBA->detach();
-            delete mpThreadGBA;
-        }
+        StopGBA();
         bRelaunchBA = true;
     }
 
@@ -2035,10 +2014,7 @@ void LoopClosing::MergeLocal()
     {
         //Verbose::PrintMess("      Thread3=LoopClosing::MergeLocal : relaunchBA=true and KFsInMap<200 and CountMaps==1 -> Launch a new thread to perfrom Global BA;", Verbose::VERBOSITY_NORMAL);
         // Launch a new thread to perform Global Bundle Adjustment
-        mbRunningGBA = true;
-        mbFinishedGBA = false;
-        mbStopGBA = false;
-        mpThreadGBA = new thread(&LoopClosing::RunGlobalBundleAdjustment,this, pMergeMap, mpCurrentKF->mnId);
+        StartGlobalBundleAdjustment(pMergeMap, mpCurrentKF->mnId);
     }
 
     mpMergeMatchedKF->AddMergeEdge(mpCurrentKF);
@@ -2091,16 +2067,7 @@ void LoopClosing::MergeLocal2()
     // If a Global Bundle Adjustment is running, abort it
     if(isRunningGBA())
     {
-        unique_lock<mutex> lock(mMutexGBA);
-        mbStopGBA = true;
-
-        mnFullBAIdx++;
-
-        if(mpThreadGBA)
-        {
-            mpThreadGBA->detach();
-            delete mpThreadGBA;
-        }
+        StopGBA();
         bRelaunchBA = true;
     }
 
@@ -2493,19 +2460,43 @@ void LoopClosing::SearchAndFuse(const vector<KeyFrame*> &vConectedKFs, vector<Ma
 
 void LoopClosing::StopGBA()
 {
-    if(!isRunningGBA())
-        return;
+    unique_lock<mutex> thread_lock(mMutexGBAThread);
+    thread* gba_thread = nullptr;
     {
         unique_lock<mutex> lock(mMutexGBA);
-        mbStopGBA = true;
-
-        mnFullBAIdx++;
-
-        if(mpThreadGBA)
+        gba_thread = mpThreadGBA;
+        if (!gba_thread)
+            return;
+        if (mbRunningGBA)
         {
-            mpThreadGBA->detach();
-            delete mpThreadGBA;
+            mbStopGBA = true;
+            ++mnFullBAIdx;
         }
+        mpThreadGBA = nullptr;
+    }
+    if (gba_thread->joinable())
+        gba_thread->join();
+    delete gba_thread;
+    unique_lock<mutex> lock(mMutexGBA);
+    mbRunningGBA = false;
+    mbFinishedGBA = true;
+}
+
+void LoopClosing::StartGlobalBundleAdjustment(Map* pMap, unsigned long keyframeId)
+{
+    StopGBA();
+    unique_lock<mutex> thread_lock(mMutexGBAThread);
+    unique_lock<mutex> lock(mMutexGBA);
+    mbRunningGBA = true;
+    mbFinishedGBA = false;
+    mbStopGBA = false;
+    try {
+        mpThreadGBA = new thread(&LoopClosing::RunGlobalBundleAdjustment, this,
+                                 pMap, keyframeId, mnFullBAIdx);
+    } catch (const std::exception&) {
+        mbRunningGBA = false;
+        mbFinishedGBA = true;
+        throw;
     }
 }
 
@@ -2530,30 +2521,35 @@ void LoopClosing::RequestReset()
 
 void LoopClosing::RequestResetActiveMap(Map *pMap)
 {
-    {
-        unique_lock<mutex> lock(mMutexReset);
-        mbResetActiveMapRequested = true;
-        mpMapToReset = pMap;
-    }
+    unique_lock<mutex> lock(mMutexReset);
+    mResetCondition.wait(lock, [this] {
+        return !mbActiveMapResetInProgress && !mbActiveMapResetHoldingWorker;
+    });
+    mbActiveMapResetInProgress = true;
+    mbResetActiveMapRequested = true;
+    mpMapToReset = pMap;
+    mResetCondition.wait(lock, [this] { return !mbResetActiveMapRequested; });
+}
 
-    while(1)
-    {
-        {
-            unique_lock<mutex> lock2(mMutexReset);
-            if(!mbResetActiveMapRequested)
-                break;
-        }
-        usleep(3000);
-    }
+void LoopClosing::FinishResetActiveMap()
+{
+    unique_lock<mutex> lock(mMutexReset);
+    mbActiveMapResetInProgress = false;
+    mResetCondition.notify_all();
 }
 
 void LoopClosing::ResetIfRequested()
 {
     unique_lock<mutex> lock(mMutexReset);
+    bool executed_reset = false;
     if(mbResetRequested)
     {
+        executed_reset = true;
         cout << "Loop closer reset requested..." << endl;
-        mlpLoopKeyFrameQueue.clear();
+        {
+            unique_lock<mutex> queue_lock(mMutexLoopQueue);
+            mlpLoopKeyFrameQueue.clear();
+        }
         mLastLoopKFid=0;  //TODO old variable, it is not use in the new algorithm
         mbResetRequested=false;
         mbResetActiveMapRequested = false;
@@ -2561,25 +2557,35 @@ void LoopClosing::ResetIfRequested()
     }
     else if(mbResetActiveMapRequested)
     {
-
-        for (list<KeyFrame*>::const_iterator it=mlpLoopKeyFrameQueue.begin(); it != mlpLoopKeyFrameQueue.end();)
         {
-            KeyFrame* pKFi = *it;
-            if(pKFi->GetMap() == mpMapToReset)
+            executed_reset = true;
+            unique_lock<mutex> queue_lock(mMutexLoopQueue);
+            for (list<KeyFrame*>::const_iterator it=mlpLoopKeyFrameQueue.begin(); it != mlpLoopKeyFrameQueue.end();)
             {
-                it = mlpLoopKeyFrameQueue.erase(it);
+                KeyFrame* pKFi = *it;
+                if(pKFi->GetMap() == mpMapToReset)
+                    it = mlpLoopKeyFrameQueue.erase(it);
+                else
+                    ++it;
             }
-            else
-                ++it;
         }
 
         mLastLoopKFid=mpAtlas->GetLastInitKFid(); //TODO old variable, it is not use in the new algorithm
         mbResetActiveMapRequested=false;
 
     }
+    if (executed_reset)
+    {
+        mbActiveMapResetHoldingWorker = mbActiveMapResetInProgress;
+        mResetCondition.notify_all();
+        mResetCondition.wait(lock, [this] { return !mbActiveMapResetInProgress; });
+        mbActiveMapResetHoldingWorker = false;
+        mResetCondition.notify_all();
+    }
 }
 
-void LoopClosing::RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoopKF)
+void LoopClosing::RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoopKF,
+                                             unsigned long generation)
 {  
     Verbose::PrintMess("Starting Global Bundle Adjustment", Verbose::VERBOSITY_NORMAL);
 
@@ -2596,9 +2602,11 @@ void LoopClosing::RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoop
     const bool bImuInit = pActiveMap->isImuInitialized();
 
     if(!bImuInit)
-        Optimizer::GlobalBundleAdjustemnt(pActiveMap,10,&mbStopGBA,nLoopKF,false);
+        Optimizer::GlobalBundleAdjustemnt(pActiveMap,10,nullptr,nLoopKF,false,
+                                          &mbStopGBA);
     else
-        Optimizer::FullInertialBA(pActiveMap,7,false,nLoopKF,&mbStopGBA);
+        Optimizer::FullInertialBA(pActiveMap,7,false,nLoopKF,nullptr,false,
+                                  1e2,1e6,nullptr,nullptr,&mbStopGBA);
 
 #ifdef REGISTER_TIMES
     std::chrono::steady_clock::time_point time_EndGBA = std::chrono::steady_clock::now();
@@ -2606,14 +2614,11 @@ void LoopClosing::RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoop
     double timeGBA = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(time_EndGBA - time_StartFGBA).count();
     vdGBA_ms.push_back(timeGBA);
 
-    if(mbStopGBA)
+    if(mbStopGBA.load())
     {
         nFGBA_abort += 1;
     }
 #endif
-
-    int idx =  mnFullBAIdx;
-    // Optimizer::GlobalBundleAdjustemnt(mpMap,10,&mbStopGBA,nLoopKF,false);
 
     // Update all MapPoints and KeyFrames
     // Local Mapping was active during BA, that means that there might be new keyframes
@@ -2621,13 +2626,13 @@ void LoopClosing::RunGlobalBundleAdjustment(Map* pActiveMap, unsigned long nLoop
     // We need to propagate the correction through the spanning tree
     {
         unique_lock<mutex> lock(mMutexGBA);
-        if(idx!=mnFullBAIdx)
+        if(generation!=mnFullBAIdx)
             return;
 
         if(!bImuInit && pActiveMap->isImuInitialized())
             return;
 
-        if(!mbStopGBA)
+        if(!mbStopGBA.load())
         {
             Verbose::PrintMess("Global Bundle Adjustment finished", Verbose::VERBOSITY_NORMAL);
             Verbose::PrintMess("Updating map ...", Verbose::VERBOSITY_NORMAL);

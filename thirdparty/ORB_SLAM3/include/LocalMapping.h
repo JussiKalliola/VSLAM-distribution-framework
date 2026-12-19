@@ -28,6 +28,7 @@
 #include "Settings.h"
 
 #include <mutex>
+#include <condition_variable>
 
 
 namespace ORB_SLAM3
@@ -60,6 +61,7 @@ public:
     void RequestStop();
     void RequestReset();
     void RequestResetActiveMap(Map* pMap);
+    void FinishResetActiveMap();
     bool Stop();
     void Release();
     bool isStopped();
@@ -198,8 +200,11 @@ protected:
     void ResetIfRequested();
     bool mbResetRequested;
     bool mbResetRequestedActiveMap;
+    bool mbActiveMapResetInProgress = false;
+    bool mbActiveMapResetHoldingWorker = false;
     Map* mpMapToReset;
     std::mutex mMutexReset;
+    std::condition_variable mResetCondition;
 
     bool CheckFinish();
     void SetFinish();

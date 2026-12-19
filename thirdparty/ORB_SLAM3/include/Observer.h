@@ -40,6 +40,10 @@ class Distributor {
         virtual void OnLMResetRequested() = 0;
         virtual void OnLMStopRequest(const bool is_local_mapping_stopped) = 0;
         virtual void OnActiveMapReset(unsigned long int map_id) = 0;
+        virtual void BeforeActiveMapReset(unsigned long int map_id) {}
+        virtual void OnActiveMapResetQuiesced(unsigned long int map_id) {}
+        virtual void AfterActiveMapReset(unsigned long int map_id) {}
+        virtual bool IsWorkerLossSimulationEnabled() const { return true; }
         
         virtual int KeyFramesInQueue() = 0;
         virtual int MapsInQueue() = 0;
@@ -54,6 +58,14 @@ class Distributor {
 
         virtual ~Distributor() {}
 };
+
+inline bool ShouldSimulateWorkerLoss(const Distributor* distributor,
+                                     bool workers_removed,
+                                     unsigned long loss_frame,
+                                     unsigned long current_frame) {
+    return distributor && distributor->IsWorkerLossSimulationEnabled() &&
+           !workers_removed && loss_frame <= current_frame;
+}
 
 }// namespace ORB_SLAM
 

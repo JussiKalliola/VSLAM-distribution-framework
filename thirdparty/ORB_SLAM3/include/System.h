@@ -141,6 +141,8 @@ public:
     // It waits until all threads have finished.
     // This function must be called before saving the trajectory.
     void Shutdown();
+    // For viewer-disabled systems: stop mapping and loop closing before shutdown.
+    void ShutdownAndWait();
     bool isShutDown();
 
     // Save camera trajectory in the TUM RGB-D dataset format.

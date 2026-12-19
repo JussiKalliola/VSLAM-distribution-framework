@@ -146,9 +146,9 @@ void System::LocalMapStats2File() {
   stats_file << "#Start time[ms], LBA time[ms], KF opt[#], KF fixed[#], MP[#], "
                 "Edges[#]"
              << endl;
-  for (int i = 0; i < orb_slam_local_mapping_->vdLBASync_ms.size(); ++i) {
+  for (size_t i = 0; i < orb_slam_local_mapping_->vdLBA_ms.size(); ++i) {
     double timestamp = orb_slam_local_mapping_->vtStartTimeLBA_ms[i];
-    stats_file << timestamp << "," << orb_slam_local_mapping_->vdLBASync_ms[i]
+    stats_file << timestamp << "," << orb_slam_local_mapping_->vdLBA_ms[i]
                << "," << orb_slam_local_mapping_->vnLBA_KFopt[i] << ","
                << orb_slam_local_mapping_->vnLBA_KFfixed[i] << ","
                << orb_slam_local_mapping_->vnLBA_MPs[i] << ","
@@ -755,6 +755,21 @@ void System::ShutDown() {
   SystemStats2File();
 
   PrintTimeStats();
+}
+
+void System::RequestFinishAndWait() {
+  dslam_map_handler_->RequestFinish();
+  dslam_kf_subscriber_->RequestFinish();
+  dslam_kf_publisher_->RequestFinish();
+  dslam_system_tracker_->RequestFinish();
+
+  for (std::thread *worker : {dslam_map_handler_thread_,
+                              dslam_kf_subscriber_thread_,
+                              dslam_kf_publisher_thread_,
+                              dslam_system_tracker_thread_}) {
+    if (worker && worker->joinable())
+      worker->join();
+  }
 }
 
 void System::LaunchThreads() {

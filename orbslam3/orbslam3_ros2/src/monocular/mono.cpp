@@ -18,7 +18,9 @@ std::shared_ptr<SlamWrapperNode> slam_node;
 
 void signalHandler(int signum) {
   if (signum == SIGINT) {
-    slam_node->publishEndMsg();
+    const char *rl_enabled = std::getenv("DSLAM_RL_FRAME_ACK");
+    if ((!rl_enabled || std::string(rl_enabled) != "1") && slam_node)
+      slam_node->publishEndMsg();
     rclcpp::shutdown(); // Ensure proper shutdown of ROS nodes
   }
 }
@@ -101,8 +103,14 @@ int main(int argc, char **argv) {
   strSaveToPath += "monocular/";
 
   std::string strDatasetName = "EuRoC";
-
-  if (strSaveToPath.find("TUM") != std::string::npos) {
+  const char *dataset_name = std::getenv("DSLAM_DATASET");
+  if (dataset_name && *dataset_name) {
+    strDatasetName = dataset_name;
+    if (strDatasetName != "EuRoC" && strDatasetName != "TUM") {
+      std::cerr << "DSLAM_DATASET must be EuRoC or TUM" << std::endl;
+      return 1;
+    }
+  } else if (strSaveToPath.find("TUM") != std::string::npos) {
     strDatasetName = "TUM";
   }
 
@@ -199,12 +207,20 @@ int main(int argc, char **argv) {
 
   // Stop all threads
   // Save camera trajectory
-  std::cout << "Saving data to the path=" << strSaveToPath << strResultFileName
-            << std::endl;
-  SLAM.SaveKeyFrameTrajectoryTUM(strSaveToPath + strResultFileName);
-  SLAM.SaveTrajectoryEuRoC(strSaveToPath + "Trajectory-" + systemId + ".txt");
+  const char *rl_enabled = std::getenv("DSLAM_RL_FRAME_ACK");
+  if (!rl_enabled || std::string(rl_enabled) != "1") {
+    std::cout << "Saving data to the path=" << strSaveToPath
+              << strResultFileName << std::endl;
+    SLAM.SaveKeyFrameTrajectoryTUM(strSaveToPath + strResultFileName);
+    SLAM.SaveTrajectoryEuRoC(strSaveToPath + "Trajectory-" + systemId + ".txt");
+  }
   std::cout << "Shutdown SLAM System" << std::endl;
-  SLAM.Shutdown();
+  if (rl_enabled && std::string(rl_enabled) == "1") {
+    mpDistSystem->RequestFinishAndWait();
+    SLAM.ShutdownAndWait();
+  } else {
+    SLAM.Shutdown();
+  }
   mpDistSystem->ShutDown();
 
   return 0;

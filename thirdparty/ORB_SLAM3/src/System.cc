@@ -586,6 +586,18 @@ void System::Shutdown()
 
 }
 
+void System::ShutdownAndWait()
+{
+    mpLoopCloser->RequestFinish();
+    if (mptLoopClosing && mptLoopClosing->joinable())
+        mptLoopClosing->join();
+    mpLoopCloser->StopGBA();
+    mpLocalMapper->RequestFinish();
+    if (mptLocalMapping && mptLocalMapping->joinable())
+        mptLocalMapping->join();
+    Shutdown();
+}
+
 bool System::isShutDown() {
     unique_lock<mutex> lock(mMutexReset);
     return mbShutDown;

@@ -2,9 +2,36 @@
 #include "./KeyFrameSubscriber.hpp"
 #include "./Observer.hpp"
 
-KeyFrameSubscriber::KeyFrameSubscriber() {}
+#include <stdexcept>
+
+KeyFrameSubscriber::KeyFrameSubscriber()
+    : is_finish_requested_(false), is_finished_(true) {}
 
 KeyFrameSubscriber::~KeyFrameSubscriber() {}
+
+ORB_SLAM3::Map *KeyFrameSubscriber::ResolveIncomingMap(std::uint64_t map_id) {
+  auto &maps = dslam_observer_->GetAllMaps();
+  auto map_it = maps.find(map_id);
+  ORB_SLAM3::Map *map = map_it == maps.end() ? nullptr : map_it->second;
+  if (!map) {
+    orb_slam_atlas_->CreateNewMap();
+    map = orb_slam_atlas_->GetCurrentMap();
+    if (!map || map->GetId() != map_id) {
+      throw std::runtime_error("Incoming keyframe map ID does not match");
+    }
+    map->attachDistributor(dslam_observer_);
+    map_it = maps.find(map_id);
+    if (map_it == maps.end() || map_it->second != map) {
+      throw std::runtime_error("Incoming keyframe map is not registered");
+    }
+    orb_slam_local_mapping_->Release();
+    orb_slam_loop_closing_->SetRunning(false);
+    orb_slam_local_mapping_->SetAcceptKeyFrames(true);
+  } else if (map->GetId() != map_id) {
+    throw std::runtime_error("Incoming keyframe map ID does not match");
+  }
+  return map;
+}
 
 void KeyFrameSubscriber::Run() {
   is_finished_ = false;
@@ -68,10 +95,17 @@ bool KeyFrameSubscriber::CheckIfKeyFrameUpdateInQueue(
 }
 
 void KeyFrameSubscriber::ProcessNewKeyFrameUpdate() {
+  const auto epoch = dslam_node_->CurrentResetEpoch();
+  SlamWrapperNode::StateOperation state_operation;
+  if (!dslam_node_->TryBeginStateOperation(epoch, &state_operation))
+    return;
+
   orbslam3_interfaces::msg::KeyFrameUpdate::SharedPtr ros_kf =
       static_cast<orbslam3_interfaces::msg::KeyFrameUpdate::SharedPtr>(NULL);
   {
     unique_lock<mutex> lock(new_ros_kf_mutex_);
+    if (ros_updated_kf_queue_by_id_.empty())
+      return;
 
     if ((orb_slam_local_mapping_->isStopped()) ||
         (dslam_observer_->GetTaskModule() == 3)) {
@@ -126,6 +160,9 @@ void KeyFrameSubscriber::ProcessNewKeyFrameUpdate() {
     return;
   }
 
+  if (ros_kf->reset_epoch != epoch)
+    return;
+
   // Start time for full processing of keyframe from ros to orb
   std::chrono::steady_clock::time_point start_time_to_orb_kf_processing =
       std::chrono::steady_clock::now();
@@ -138,16 +175,8 @@ void KeyFrameSubscriber::ProcessNewKeyFrameUpdate() {
   // Get maps and the map where KF is
   std::map<unsigned long int, ORB_SLAM3::Map *> &orb_slam_maps =
       dslam_observer_->GetAllMaps();
-  ORB_SLAM3::Map *orb_slam_current_map = orb_slam_maps[ros_kf->mp_map_id];
-
-  if (!orb_slam_current_map) {
-    orb_slam_atlas_->CreateNewMap();
-    orb_slam_current_map = orb_slam_atlas_->GetCurrentMap();
-    orb_slam_current_map->attachDistributor(dslam_observer_);
-    orb_slam_local_mapping_->Release();
-    orb_slam_loop_closing_->SetRunning(false);
-    orb_slam_local_mapping_->SetAcceptKeyFrames(true);
-  }
+  ORB_SLAM3::Map *orb_slam_current_map =
+      ResolveIncomingMap(ros_kf->mp_map_id);
 
   // Create map data structures for postloads
   std::vector<bool> new_map_point_flags;
@@ -424,7 +453,10 @@ void KeyFrameSubscriber::ProcessNewKeyFrameUpdate() {
 }
 
 void KeyFrameSubscriber::ProcessNewKeyFrame() {
-
+  const auto epoch = dslam_node_->CurrentResetEpoch();
+  SlamWrapperNode::StateOperation state_operation;
+  if (!dslam_node_->TryBeginStateOperation(epoch, &state_operation))
+    return;
   orbslam3_interfaces::msg::KeyFrame::SharedPtr ros_kf =
       static_cast<orbslam3_interfaces::msg::KeyFrame::SharedPtr>(NULL);
   {
@@ -463,6 +495,9 @@ void KeyFrameSubscriber::ProcessNewKeyFrame() {
     return;
   }
 
+  if (ros_kf->reset_epoch != epoch)
+    return;
+
   // Start of a timer -------------
   std::chrono::steady_clock::time_point start_time_to_orb_kf_processing =
       std::chrono::steady_clock::now();
@@ -475,16 +510,8 @@ void KeyFrameSubscriber::ProcessNewKeyFrame() {
   // Get maps and the map where KF is
   std::map<unsigned long int, ORB_SLAM3::Map *> &orb_slam_maps =
       dslam_observer_->GetAllMaps();
-  ORB_SLAM3::Map *orb_slam_current_map = orb_slam_maps[ros_kf->mp_map_id];
-
-  if (!orb_slam_current_map) {
-    orb_slam_atlas_->CreateNewMap();
-    orb_slam_current_map = orb_slam_atlas_->GetCurrentMap();
-    orb_slam_current_map->attachDistributor(dslam_observer_);
-    orb_slam_local_mapping_->Release();
-    orb_slam_loop_closing_->SetRunning(false);
-    orb_slam_local_mapping_->SetAcceptKeyFrames(true);
-  }
+  ORB_SLAM3::Map *orb_slam_current_map =
+      ResolveIncomingMap(ros_kf->mp_map_id);
 
   // Create map data structures for postloads
   std::map<std::string, ORB_SLAM3::MapPoint *> &orb_slam_map_points_by_id =

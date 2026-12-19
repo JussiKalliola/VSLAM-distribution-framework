@@ -6,20 +6,32 @@
 #include "rclcpp/subscription_options.hpp"
 #include "slam-wrapper-node.hpp"
 
+#include <chrono>
+#include <algorithm>
+#include <atomic>
 #include <cstdlib>
+#include <iomanip>
+#include <limits>
+#include <random>
 #include <rmw/qos_profiles.h>
+#include <sstream>
+#include <stdexcept>
 #include <stdlib.h>
 
 #include <boost/archive/text_iarchive.hpp>
 #include <boost/archive/text_oarchive.hpp>
 
-bool loop_closure_in_progress = false;
+std::atomic<bool> loop_closure_in_progress{false};
 std::string system_id = "";
 long int map_publish_counter = 0;
 long int atlas_publish_counter = 0;
 std::vector<std::string> key_frames_from_omnet = std::vector<std::string>();
 std::map<std::string, std::string> slam_to_omnet_mapping = {
     {"TR", "client0"}, {"LM", "client1"}, {"LC", "client2"}};
+constexpr std::uint8_t kResetPhasePrepare = 1;
+constexpr std::uint8_t kResetPhaseCommit = 2;
+constexpr std::uint8_t kResetAckPhaseReady = 1;
+constexpr std::uint8_t kResetAckPhaseCommitted = 2;
 
 SlamWrapperNode::SlamWrapperNode(
     ORB_SLAM3::System *orb_slam_system,
@@ -86,11 +98,319 @@ SlamWrapperNode::SlamWrapperNode(
   worker_message.data = task_module_id;
 
   worker_publisher_->publish(worker_message);
+
+  const char *rl_enabled = std::getenv("DSLAM_RL_FRAME_ACK");
+  if (rl_enabled && std::string(rl_enabled) == "1") {
+    std::random_device random;
+    std::ostringstream instance_id;
+    for (int i = 0; i < 4; ++i)
+      instance_id << std::hex << std::setw(8) << std::setfill('0') << random();
+    orbslam3_interfaces::msg::RlWorkerStatus worker_status;
+    worker_status.module_id = task_module_id;
+    worker_status.instance_id = instance_id.str();
+    rl_worker_status_publisher_ =
+        this->create_publisher<orbslam3_interfaces::msg::RlWorkerStatus>(
+            "/rl/worker_status", rclcpp::QoS(10).reliable());
+    rl_worker_status_timer_ = this->create_wall_timer(
+        std::chrono::milliseconds(500), [this, worker_status]() {
+          rl_worker_status_publisher_->publish(worker_status);
+        });
+    rl_worker_probe_subscriber_ =
+        this->create_subscription<std_msgs::msg::String>(
+            "/rl/status_probe", rclcpp::QoS(10).reliable(),
+            [this, worker_status](std_msgs::msg::String::SharedPtr probe) {
+              if (probe->data.empty())
+                return;
+              auto reply = worker_status;
+              reply.probe_id = probe->data;
+              rl_worker_status_publisher_->publish(reply);
+            });
+    rl_ready_publisher_ = this->create_publisher<std_msgs::msg::Int32>(
+        "/rl/ready", rclcpp::QoS(10).transient_local().reliable());
+    rl_ready_timer_ = this->create_wall_timer(
+        std::chrono::milliseconds(100), [this, task_module_id]() {
+          if (!dslam_observer_->CheckIfWorkerExists(1) ||
+              !dslam_observer_->CheckIfWorkerExists(2) ||
+              !dslam_observer_->CheckIfWorkerExists(3))
+            return;
+          std_msgs::msg::Int32 ready;
+          ready.data = task_module_id;
+          rl_ready_publisher_->publish(ready);
+          rl_ready_timer_->cancel();
+        });
+  }
 }
 
 SlamWrapperNode::~SlamWrapperNode() {
 
   RCLCPP_FATAL(this->get_logger(), "Destroying SlamWrapperNode...");
+}
+
+SlamWrapperNode::StateOperation::~StateOperation() {
+  if (owner_)
+    owner_->ReleaseStateOperation(tracking_);
+}
+
+bool SlamWrapperNode::TryBeginStateOperation(std::uint64_t epoch,
+                                             StateOperation *operation) {
+  if (!operation || operation->owner_)
+    return false;
+
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if ((reset_in_progress_ &&
+       reset_replay_thread_ != std::this_thread::get_id()) ||
+      epoch != reset_epoch_)
+    return false;
+
+  ++active_state_operations_;
+  operation->owner_ = this;
+  return true;
+}
+
+bool SlamWrapperNode::TryBeginTrackingOperation(StateOperation *operation) {
+  if (!operation || operation->owner_)
+    return false;
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (reset_in_progress_ || tracking_thread_ != std::thread::id())
+    return false;
+  ++active_state_operations_;
+  tracking_thread_ = std::this_thread::get_id();
+  operation->owner_ = this;
+  operation->tracking_ = true;
+  return true;
+}
+
+bool SlamWrapperNode::TryBeginOrDeferStateOperation(
+    std::uint64_t epoch, StateOperation *operation,
+    std::function<void()> retry) {
+  if (!operation || operation->owner_)
+    return false;
+
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (reset_in_progress_ &&
+      reset_replay_thread_ != std::this_thread::get_id()) {
+    if (epoch == pending_reset_epoch_) {
+      if (deferred_state_messages_.size() >= 1024)
+        throw std::runtime_error("Reset message buffer is full");
+      deferred_state_messages_.push_back(std::move(retry));
+    }
+    return false;
+  }
+  if (epoch != reset_epoch_)
+    return false;
+
+  ++active_state_operations_;
+  operation->owner_ = this;
+  return true;
+}
+
+std::size_t SlamWrapperNode::PendingResetMessageCount() {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return deferred_state_messages_.size();
+}
+
+void SlamWrapperNode::ReleaseStateOperation(bool tracking) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (tracking && tracking_suspended_for_reset_)
+    tracking_suspended_for_reset_ = false;
+  else if (active_state_operations_ > 0)
+    --active_state_operations_;
+  if (tracking)
+    tracking_thread_ = std::thread::id();
+  state_condition_.notify_all();
+}
+
+std::uint64_t SlamWrapperNode::CurrentResetEpoch() {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return reset_epoch_;
+}
+
+void SlamWrapperNode::BeginActiveMapReset(unsigned long int map_id) {
+  std::unique_lock<std::mutex> lock(state_mutex_);
+  if (reset_in_progress_) {
+    if (reset_is_remote_ && !remote_reset_core_started_ &&
+        remote_reset_thread_ == std::this_thread::get_id() &&
+        pending_reset_map_id_ == map_id) {
+      remote_reset_core_started_ = true;
+      return;
+    }
+    throw std::runtime_error("Another active-map reset is in progress");
+  }
+  if (reset_epoch_ == std::numeric_limits<std::uint64_t>::max())
+    throw std::runtime_error("Reset epoch limit has been reached");
+
+  reset_in_progress_ = true;
+  reset_is_remote_ = false;
+  remote_reset_ready_ = false;
+  remote_reset_core_started_ = false;
+  remote_reset_thread_ = std::thread::id();
+  pending_reset_epoch_ = reset_epoch_ + 1;
+  pending_reset_map_id_ = map_id;
+  if (tracking_thread_ == std::this_thread::get_id()) {
+    --active_state_operations_;
+    tracking_suspended_for_reset_ = true;
+  }
+  state_condition_.wait(lock,
+                        [this] { return active_state_operations_ == 0; });
+  const std::uint64_t epoch = pending_reset_epoch_;
+  lock.unlock();
+
+  std::set<unsigned int> workers = dslam_observer_->GetRegisteredWorkers();
+  const char *rl_enabled = std::getenv("DSLAM_RL_FRAME_ACK");
+  if (rl_enabled && std::string(rl_enabled) == "1")
+    workers = {1, 2, 3};
+  workers.erase(static_cast<unsigned int>(dslam_observer_->GetTaskModule()));
+  {
+    std::lock_guard<std::mutex> state_lock(state_mutex_);
+    reset_expected_workers_ = workers;
+  }
+  if (!workers.empty())
+    WaitForResetAcknowledgements(map_id, epoch, kResetAckPhaseReady, workers);
+}
+
+void SlamWrapperNode::PrepareRemoteActiveMapReset(
+    std::uint64_t epoch, unsigned long int map_id) {
+  std::unique_lock<std::mutex> lock(state_mutex_);
+  if (reset_epoch_ == std::numeric_limits<std::uint64_t>::max())
+    throw std::runtime_error("Reset epoch limit has been reached");
+  if (epoch != reset_epoch_ + 1)
+    throw std::runtime_error("Reset request has a stale or skipped epoch");
+  if (reset_in_progress_)
+    throw std::runtime_error("Another active-map reset is in progress");
+
+  reset_in_progress_ = true;
+  reset_is_remote_ = true;
+  remote_reset_ready_ = false;
+  remote_reset_core_started_ = false;
+  remote_reset_thread_ = std::this_thread::get_id();
+  pending_reset_epoch_ = epoch;
+  pending_reset_map_id_ = map_id;
+  state_condition_.wait(lock,
+                        [this] { return active_state_operations_ == 0; });
+}
+
+bool SlamWrapperNode::IsRemoteActiveMapResetReady(
+    std::uint64_t epoch, unsigned long int map_id) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  return reset_in_progress_ && reset_is_remote_ && remote_reset_ready_ &&
+         pending_reset_epoch_ == epoch && pending_reset_map_id_ == map_id;
+}
+
+void SlamWrapperNode::MarkRemoteActiveMapResetReady(std::uint64_t epoch) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  if (!reset_in_progress_ || !reset_is_remote_ ||
+      !remote_reset_core_started_ || pending_reset_epoch_ != epoch)
+    throw std::runtime_error("Remote reset state does not match");
+  remote_reset_ready_ = true;
+}
+
+void SlamWrapperNode::ClearActiveMapResetState(unsigned long int map_id) {
+  loop_closure_in_progress = false;
+  dslam_map_handler_->ResetQueue();
+  dslam_kf_subscriber_->ResetQueue(true);
+  dslam_kf_publisher_->ResetQueue();
+
+  auto &maps_by_id = dslam_observer_->GetAllMaps();
+  auto map_it = maps_by_id.find(map_id);
+  if (map_it != maps_by_id.end() && map_it->second) {
+    dslam_observer_->ClearMapPointsFromMap(map_it->second);
+    dslam_observer_->ClearKeyFramesFromMap(map_it->second);
+  }
+}
+
+void SlamWrapperNode::WaitForResetAcknowledgements(
+    unsigned long int map_id, std::uint64_t epoch, std::uint8_t phase,
+    const std::set<unsigned int> &workers) {
+  {
+    std::lock_guard<std::mutex> lock(reset_ack_mutex_);
+    reset_ack_epoch_ = epoch;
+    reset_ack_phase_ = phase;
+    reset_ack_modules_.clear();
+  }
+
+  const std::uint8_t control_phase =
+      phase == kResetAckPhaseReady ? kResetPhasePrepare : kResetPhaseCommit;
+  publishResetActiveMap(map_id, epoch, control_phase);
+
+  std::unique_lock<std::mutex> lock(reset_ack_mutex_);
+  const bool acknowledged = reset_ack_condition_.wait_for(
+      lock, std::chrono::seconds(30), [this, &workers, epoch, phase] {
+        return reset_ack_epoch_ == epoch && reset_ack_phase_ == phase &&
+               std::all_of(workers.begin(), workers.end(),
+                           [this](unsigned int module_id) {
+                             return reset_ack_modules_.count(module_id) > 0;
+                           });
+      });
+  if (!acknowledged)
+    throw std::runtime_error("Timed out waiting for reset acknowledgements");
+}
+
+void SlamWrapperNode::FinishActiveMapReset(unsigned long int map_id) {
+  std::uint64_t epoch = 0;
+  std::set<unsigned int> workers;
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!reset_in_progress_ || pending_reset_map_id_ != map_id)
+      throw std::runtime_error("Active-map reset state does not match");
+    if (reset_is_remote_)
+      return;
+    epoch = pending_reset_epoch_;
+    workers = reset_expected_workers_;
+  }
+
+  if (!workers.empty())
+    WaitForResetAcknowledgements(map_id, epoch, kResetAckPhaseCommitted,
+                                 workers);
+
+  ReleaseActiveMapReset(epoch);
+  dslam_observer_->UpdateLastResetTime();
+}
+
+void SlamWrapperNode::CompleteRemoteActiveMapReset(std::uint64_t epoch) {
+  {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!reset_in_progress_ || !reset_is_remote_ ||
+        !remote_reset_ready_ || pending_reset_epoch_ != epoch)
+      throw std::runtime_error("Remote reset state does not match");
+  }
+  ReleaseActiveMapReset(epoch);
+  dslam_observer_->UpdateLastResetTime();
+}
+
+void SlamWrapperNode::ReleaseActiveMapReset(std::uint64_t epoch) {
+  std::unique_lock<std::mutex> lock(state_mutex_);
+  if (!reset_in_progress_ || pending_reset_epoch_ != epoch ||
+      reset_replay_thread_ != std::thread::id())
+    throw std::runtime_error("Active-map reset release state does not match");
+  reset_epoch_ = epoch;
+  reset_replay_thread_ = std::this_thread::get_id();
+  while (!deferred_state_messages_.empty()) {
+    auto retry = std::move(deferred_state_messages_.front());
+    deferred_state_messages_.pop_front();
+    lock.unlock();
+    try {
+      retry();
+    } catch (...) {
+      lock.lock();
+      reset_replay_thread_ = std::thread::id();
+      throw;
+    }
+    lock.lock();
+  }
+  reset_in_progress_ = false;
+  reset_is_remote_ = false;
+  remote_reset_ready_ = false;
+  remote_reset_core_started_ = false;
+  remote_reset_thread_ = std::thread::id();
+  reset_replay_thread_ = std::thread::id();
+  reset_expected_workers_.clear();
+  pending_reset_epoch_ = 0;
+  pending_reset_map_id_ = 0;
+  if (tracking_suspended_for_reset_) {
+    ++active_state_operations_;
+    tracking_suspended_for_reset_ = false;
+  }
+  state_condition_.notify_all();
 }
 
 /* Publish functions */
@@ -101,6 +421,7 @@ SlamWrapperNode::~SlamWrapperNode() {
 void SlamWrapperNode::publishKeyFrame(
     const orbslam3_interfaces::msg::KeyFrame::SharedPtr ros_key_frame,
     unsigned int target_module_id) {
+  ros_key_frame->reset_epoch = CurrentResetEpoch();
   if (is_omnet_sim_enabled_) {
     // Send scheduling metadata separately from the KeyFrame payload.
     std::vector<std::string> receivers;
@@ -141,6 +462,7 @@ void SlamWrapperNode::publishKeyFrame(
 
 void SlamWrapperNode::publishKeyFrame(
     orbslam3_interfaces::msg::KeyFrameUpdate ros_key_frame_update) {
+  ros_key_frame_update.reset_epoch = CurrentResetEpoch();
   std_msgs::msg::Header header;
   header.stamp = this->now();
   ros_key_frame_update.header = header;
@@ -158,6 +480,10 @@ void SlamWrapperNode::publishKeyFrame(
 /*        Atlas        */
 void SlamWrapperNode::publishAtlas(
     const orbslam3_interfaces::msg::Atlas::SharedPtr &ros_atlas) {
+  ros_atlas->reset_epoch = CurrentResetEpoch();
+  ros_atlas->mp_current_map.reset_epoch = ros_atlas->reset_epoch;
+  for (auto &key_frame_update : ros_atlas->mp_current_map.msp_keyframes)
+    key_frame_update.reset_epoch = ros_atlas->reset_epoch;
 
   std_msgs::msg::Header header;
   header.stamp = this->now();
@@ -201,6 +527,9 @@ void SlamWrapperNode::publishAtlas(
 /*        Map        */
 void SlamWrapperNode::publishMap(
     const orbslam3_interfaces::msg::Map::SharedPtr ros_map) {
+  ros_map->reset_epoch = CurrentResetEpoch();
+  for (auto &key_frame_update : ros_map->msp_keyframes)
+    key_frame_update.reset_epoch = ros_map->reset_epoch;
 
   std_msgs::msg::Header header;
   header.stamp = this->now();
@@ -272,23 +601,42 @@ void SlamWrapperNode::publishLMResetRequested() {
   lm_reset_requested_publisher_->publish(msg);
 }
 
-void SlamWrapperNode::publishResetActiveMap(unsigned long int map_id) {
-  RCLCPP_DEBUG(this->get_logger(), "Publishing Reset Active map, id=%d",
-               map_id);
-  orbslam3_interfaces::msg::Int64 msg = orbslam3_interfaces::msg::Int64();
+void SlamWrapperNode::publishResetActiveMap(unsigned long int map_id,
+                                             std::uint64_t epoch,
+                                             std::uint8_t phase) {
+  RCLCPP_DEBUG(this->get_logger(),
+               "Publishing reset phase %u for map %lu, epoch %llu", phase,
+               map_id, static_cast<unsigned long long>(epoch));
+  orbslam3_interfaces::msg::ResetActiveMap msg =
+      orbslam3_interfaces::msg::ResetActiveMap();
   msg.system_id = std::getenv("SLAM_SYSTEM_ID");
-  msg.data = static_cast<long int>(map_id);
-
-  std_msgs::msg::Header header;
-  header.stamp = this->now();
-  msg.header = header;
-
-  dslam_observer_->UpdateLastResetTime();
-  dslam_map_handler_->ResetQueue();
-  dslam_kf_subscriber_->ResetQueue(true);
-  dslam_kf_publisher_->ResetQueue();
+  msg.map_id = map_id;
+  msg.epoch = epoch;
+  msg.phase = phase;
 
   sys_reset_active_map_publisher_->publish(msg);
+}
+
+void SlamWrapperNode::publishResetActiveMapAck(std::uint64_t epoch,
+                                               std::uint8_t phase) {
+  orbslam3_interfaces::msg::ResetActiveMapAck msg;
+  msg.system_id = std::getenv("SLAM_SYSTEM_ID");
+  msg.module_id = static_cast<std::uint32_t>(dslam_observer_->GetTaskModule());
+  msg.epoch = epoch;
+  msg.phase = phase;
+  sys_reset_active_map_ack_publisher_->publish(msg);
+}
+
+void SlamWrapperNode::GrabResetActiveMapAck(
+    const orbslam3_interfaces::msg::ResetActiveMapAck::SharedPtr msg) {
+  if (msg->system_id == std::getenv("SLAM_SYSTEM_ID"))
+    return;
+
+  std::lock_guard<std::mutex> lock(reset_ack_mutex_);
+  if (msg->epoch != reset_ack_epoch_ || msg->phase != reset_ack_phase_)
+    return;
+  reset_ack_modules_.insert(msg->module_id);
+  reset_ack_condition_.notify_all();
 }
 
 /* OBJECT SUBSCRIPTION CALLBACKS */
@@ -299,6 +647,12 @@ void SlamWrapperNode::GrabKeyFrame(
 
   if ((ros_key_frame->system_id == std::getenv("SLAM_SYSTEM_ID")))
     return;
+  StateOperation state_operation;
+  if (!TryBeginOrDeferStateOperation(
+          ros_key_frame->reset_epoch, &state_operation,
+          [this, ros_key_frame] { GrabKeyFrame(ros_key_frame); })) {
+    return;
+  }
 
   if (orb_slam_local_mapping_->isStopped()) {
     dslam_observer_->EraseKeyFrame(ros_key_frame->mn_id);
@@ -343,6 +697,14 @@ void SlamWrapperNode::GrabKeyFrameUpdate(
 
   if (ros_key_frame_update->system_id == std::getenv("SLAM_SYSTEM_ID"))
     return;
+  StateOperation state_operation;
+  if (!TryBeginOrDeferStateOperation(
+          ros_key_frame_update->reset_epoch, &state_operation,
+          [this, ros_key_frame_update] {
+            GrabKeyFrameUpdate(ros_key_frame_update);
+          })) {
+    return;
+  }
 
   rclcpp::Time message_time = ros_key_frame_update->header.stamp;
   std::chrono::system_clock::time_point message_sent_at(
@@ -365,6 +727,12 @@ void SlamWrapperNode::GrabAtlas(
     const orbslam3_interfaces::msg::Atlas::SharedPtr ros_atlas) {
   if (ros_atlas->system_id == std::getenv("SLAM_SYSTEM_ID"))
     return;
+  StateOperation state_operation;
+  if (!TryBeginOrDeferStateOperation(
+          ros_atlas->reset_epoch, &state_operation,
+          [this, ros_atlas] { GrabAtlas(ros_atlas); })) {
+    return;
+  }
 
   if (!is_omnet_sim_enabled_) {
     rclcpp::Time message_time = ros_atlas->header.stamp;
@@ -397,6 +765,12 @@ void SlamWrapperNode::GrabMap(
     const orbslam3_interfaces::msg::Map::SharedPtr ros_map) {
   if ((ros_map->system_id == std::getenv("SLAM_SYSTEM_ID")))
     return;
+  StateOperation state_operation;
+  if (!TryBeginOrDeferStateOperation(
+          ros_map->reset_epoch, &state_operation,
+          [this, ros_map] { GrabMap(ros_map); })) {
+    return;
+  }
   if (orb_slam_local_mapping_->isStopped())
     return;
 
@@ -434,45 +808,72 @@ void SlamWrapperNode::GrabMap(
 
 /*        System Reset Active Map*/
 void SlamWrapperNode::GrabResetActiveMap(
-    const orbslam3_interfaces::msg::Int64::SharedPtr msg) {
+    const orbslam3_interfaces::msg::ResetActiveMap::SharedPtr msg) {
 
   if (msg->system_id == std::getenv("SLAM_SYSTEM_ID"))
     return;
 
-  dslam_observer_->UpdateLastResetTime();
+  auto *current_map = orb_slam_atlas_->GetCurrentMap();
+  if (!current_map || current_map->GetId() != msg->map_id) {
+    throw std::runtime_error("Reset requested for a non-active map");
+  }
+  const std::uint64_t current_epoch = CurrentResetEpoch();
+  if (msg->phase == kResetPhasePrepare) {
+    if (msg->epoch == current_epoch) {
+      publishResetActiveMapAck(msg->epoch, kResetAckPhaseCommitted);
+      return;
+    }
+    if (IsRemoteActiveMapResetReady(msg->epoch, msg->map_id)) {
+      publishResetActiveMapAck(msg->epoch, kResetAckPhaseReady);
+      return;
+    }
+    if (msg->epoch != current_epoch + 1)
+      throw std::runtime_error("Reset request has a stale or skipped epoch");
+    if (msg->map_id >
+        static_cast<std::uint64_t>(std::numeric_limits<long int>::max()))
+      throw std::runtime_error("Reset map ID exceeds the supported range");
 
-  orb_slam_loop_closing_->StopGBA();
+    PrepareRemoteActiveMapReset(msg->epoch, msg->map_id);
+    RCLCPP_DEBUG(this->get_logger(), "Preparing reset for map %lu, epoch %llu",
+                 static_cast<unsigned long>(msg->map_id),
+                 static_cast<unsigned long long>(msg->epoch));
 
-  dslam_kf_publisher_->ResetQueue();
-  dslam_kf_subscriber_->ResetQueue(true);
-  dslam_map_handler_->ResetQueue();
+    orb_slam_tracker_->ResetActiveMap(false,
+                                      static_cast<long int>(msg->map_id));
 
-  // Stop the loop-closer and clear cached distributor objects before resetting
-  // the active map in ORB-SLAM3.
-  RCLCPP_DEBUG(this->get_logger(), "Reset requested for Active map id=%d",
-               msg->data);
+    orb_slam_local_mapping_->Release();
+    orb_slam_loop_closing_->SetRunning(false);
+    orb_slam_local_mapping_->SetAcceptKeyFrames(true);
+    if (dslam_observer_->GetTaskModule() == 2)
+      publishLMIsBusy(false);
 
-  auto maps_by_id = dslam_observer_->GetAllMaps();
-  if (maps_by_id[msg->data]) {
-    dslam_observer_->ClearMapPointsFromMap(maps_by_id[msg->data]);
-    dslam_observer_->ClearKeyFramesFromMap(maps_by_id[msg->data]);
+    MarkRemoteActiveMapResetReady(msg->epoch);
+    publishResetActiveMapAck(msg->epoch, kResetAckPhaseReady);
+    return;
   }
 
-  if (dslam_observer_->GetTaskModule() == 2)
-    orb_slam_tracker_->ResetActiveMap(false, msg->data);
-  else
-    orb_slam_tracker_->ResetActiveMap(true, msg->data);
+  if (msg->phase == kResetPhaseCommit) {
+    if (msg->epoch == current_epoch) {
+      publishResetActiveMapAck(msg->epoch, kResetAckPhaseCommitted);
+      return;
+    }
+    if (!IsRemoteActiveMapResetReady(msg->epoch, msg->map_id))
+      throw std::runtime_error("Reset commit has no matching prepared reset");
+    CompleteRemoteActiveMapReset(msg->epoch);
+    publishResetActiveMapAck(msg->epoch, kResetAckPhaseCommitted);
+    return;
+  }
 
-  orb_slam_local_mapping_->Release();
-  orb_slam_loop_closing_->SetRunning(false);
-  orb_slam_local_mapping_->SetAcceptKeyFrames(true);
-  if (dslam_observer_->GetTaskModule() == 2)
-    publishLMIsBusy(false);
+  throw std::runtime_error("Reset request has an unknown phase");
 }
 
 /*        LocalMapping reset        */
 void SlamWrapperNode::GrabLMResetRequested(
     const std_msgs::msg::Bool::SharedPtr msg) {
+  StateOperation state_operation;
+  if (!TryBeginStateOperation(CurrentResetEpoch(), &state_operation))
+    return;
+
   RCLCPP_DEBUG(this->get_logger(), "Reset requested for Local mapping=%d",
                msg->data);
 
@@ -486,6 +887,10 @@ void SlamWrapperNode::GrabLMResetRequested(
 /*        LocalMapping - Active        */
 void SlamWrapperNode::GrabLMBusy(
     const orbslam3_interfaces::msg::Bool::SharedPtr msg) {
+  StateOperation state_operation;
+  if (!TryBeginStateOperation(CurrentResetEpoch(), &state_operation))
+    return;
+
   if (msg->system_id == std::getenv("SLAM_SYSTEM_ID"))
     return;
 
@@ -498,6 +903,10 @@ void SlamWrapperNode::GrabLMBusy(
 /*        Interrupt BA in LocalMapping        */
 void SlamWrapperNode::GrabInterruptBA(
     const orbslam3_interfaces::msg::Bool::SharedPtr msg) {
+  StateOperation state_operation;
+  if (!TryBeginStateOperation(CurrentResetEpoch(), &state_operation))
+    return;
+
   if (msg->system_id == std::getenv("SLAM_SYSTEM_ID"))
     return;
 
@@ -542,6 +951,10 @@ void SlamWrapperNode::publishStopLM(const bool should_stop) {
 
 void SlamWrapperNode::stopLMCallback(
     orbslam3_interfaces::msg::Bool::SharedPtr msg) {
+  StateOperation state_operation;
+  if (!TryBeginStateOperation(CurrentResetEpoch(), &state_operation))
+    return;
+
 
   if (msg->data && msg->system_id == "LC") {
     RCLCPP_DEBUG(
@@ -567,6 +980,10 @@ void SlamWrapperNode::stopLMCallback(
 // Omnetpp related callbacks
 void SlamWrapperNode::omnetppCallback(
     omnetpp_interfaces::msg::SchedulerMsg::SharedPtr scheduler_message) {
+  StateOperation state_operation;
+  if (!TryBeginStateOperation(CurrentResetEpoch(), &state_operation))
+    return;
+
 
   RCLCPP_DEBUG_STREAM(this->get_logger(),
                       "Received metadata from Omnet++ for data type="
@@ -724,9 +1141,12 @@ void SlamWrapperNode::CreatePublishers() {
   RCLCPP_INFO(this->get_logger(),
               "Creating a publisher for a topic /Map/Active/Reset");
   sys_reset_active_map_publisher_ =
-      this->create_publisher<orbslam3_interfaces::msg::Int64>(
+      this->create_publisher<orbslam3_interfaces::msg::ResetActiveMap>(
           "/Map/Reset/Active",
-          rclcpp::QoS(rclcpp::KeepLast(10), rmw_qos_profile_default));
+          rclcpp::QoS(10).reliable());
+  sys_reset_active_map_ack_publisher_ =
+      this->create_publisher<orbslam3_interfaces::msg::ResetActiveMapAck>(
+          "/Map/Reset/Active/Ack", rclcpp::QoS(10).reliable());
 
   /* Destroy */
   RCLCPP_INFO(this->get_logger(), "Creating a publisher for a topic /destroy");
@@ -881,10 +1301,15 @@ void SlamWrapperNode::CreateSubscribers() {
   RCLCPP_INFO(this->get_logger(),
               "Creating a subscriber for a topic /Map/Reset/Active");
   system_reset_active_map_subscriber_ =
-      this->create_subscription<orbslam3_interfaces::msg::Int64>(
-          "Map/Reset/Active",
-          rclcpp::QoS(rclcpp::KeepLast(10), rmw_qos_profile_default),
+      this->create_subscription<orbslam3_interfaces::msg::ResetActiveMap>(
+          "/Map/Reset/Active",
+          rclcpp::QoS(10).reliable(),
           std::bind(&SlamWrapperNode::GrabResetActiveMap, this,
+                    std::placeholders::_1));
+  system_reset_active_map_ack_subscriber_ =
+      this->create_subscription<orbslam3_interfaces::msg::ResetActiveMapAck>(
+          "/Map/Reset/Active/Ack", rclcpp::QoS(10).reliable(),
+          std::bind(&SlamWrapperNode::GrabResetActiveMapAck, this,
                     std::placeholders::_1));
 
   /* Destroy node */

@@ -87,6 +87,11 @@ public:
   void ShutDown();
 
   /**
+   * @brief Stops the distributor threads and waits for them to exit.
+   */
+  void RequestFinishAndWait();
+
+  /**
    * @brief Writes tracking and lost-tracking statistics.
    */
   void TrackStats2File();
@@ -150,8 +155,8 @@ private:
   Tracker *dslam_system_tracker_;
 
   // Worker threads owned by this distributor system.
-  std::thread *dslam_kf_publisher_thread_;
-  std::thread *dslam_kf_subscriber_thread_;
-  std::thread *dslam_map_handler_thread_;
-  std::thread *dslam_system_tracker_thread_;
+  std::thread *dslam_kf_publisher_thread_ = nullptr;
+  std::thread *dslam_kf_subscriber_thread_ = nullptr;
+  std::thread *dslam_map_handler_thread_ = nullptr;
+  std::thread *dslam_system_tracker_thread_ = nullptr;
 };

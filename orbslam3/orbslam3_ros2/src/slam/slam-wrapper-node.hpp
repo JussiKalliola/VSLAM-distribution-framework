@@ -5,6 +5,7 @@
 #include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/int32.hpp"
 #include "std_msgs/msg/int64.hpp"
+#include "std_msgs/msg/string.hpp"
 
 // ORB-SLAM3 distributor messages.
 #include "orbslam3_interfaces/msg/atlas.hpp"
@@ -13,6 +14,9 @@
 #include "orbslam3_interfaces/msg/key_frame.hpp"
 #include "orbslam3_interfaces/msg/map.hpp"
 #include "orbslam3_interfaces/msg/map_point.hpp"
+#include "orbslam3_interfaces/msg/rl_worker_status.hpp"
+#include "orbslam3_interfaces/msg/reset_active_map.hpp"
+#include "orbslam3_interfaces/msg/reset_active_map_ack.hpp"
 
 // OMNeT++ scheduler messages.
 #include "omnetpp_interfaces/msg/scheduler_msg.hpp"
@@ -20,7 +24,14 @@
 // Utilities and image conversion.
 #include "utility.hpp"
 #include <cv_bridge/cv_bridge.h>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
 #include <mutex>
+#include <set>
+#include <thread>
 
 // ORB-SLAM3 system API.
 #include "System.h"
@@ -39,6 +50,19 @@ class KeyFrameSubscriber;
  */
 class SlamWrapperNode : public rclcpp::Node {
 public:
+  class StateOperation {
+  public:
+    StateOperation() = default;
+    ~StateOperation();
+    StateOperation(const StateOperation &) = delete;
+    StateOperation &operator=(const StateOperation &) = delete;
+
+  private:
+    friend class SlamWrapperNode;
+    SlamWrapperNode *owner_ = nullptr;
+    bool tracking_ = false;
+  };
+
   /**
    * @brief Creates the wrapper node and connects the distributor components.
    * @param orb_slam_system ORB-SLAM3 system served by this node.
@@ -102,10 +126,30 @@ public:
   publishAtlas(const orbslam3_interfaces::msg::Atlas::SharedPtr &ros_atlas);
 
   /**
-   * @brief Publishes a request to reset the active Map.
+   * @brief Publishes a request to reset the active Map at a new epoch.
    * @param map_id ID of the Map to reset.
+   * @param epoch Reset epoch to apply.
    */
-  void publishResetActiveMap(unsigned long int map_id);
+  void publishResetActiveMap(unsigned long int map_id, std::uint64_t epoch,
+                             std::uint8_t phase);
+  void publishResetActiveMapAck(std::uint64_t epoch, std::uint8_t phase);
+
+  bool TryBeginStateOperation(std::uint64_t epoch, StateOperation *operation);
+  bool TryBeginTrackingOperation(StateOperation *operation);
+  bool TryBeginOrDeferStateOperation(std::uint64_t epoch,
+                                     StateOperation *operation,
+                                     std::function<void()> retry);
+  std::size_t PendingResetMessageCount();
+  std::uint64_t CurrentResetEpoch();
+  void PrepareRemoteActiveMapReset(std::uint64_t epoch,
+                                   unsigned long int map_id);
+  void CompleteRemoteActiveMapReset(std::uint64_t epoch);
+  bool IsRemoteActiveMapResetReady(std::uint64_t epoch,
+                                   unsigned long int map_id);
+  void MarkRemoteActiveMapResetReady(std::uint64_t epoch);
+  void BeginActiveMapReset(unsigned long int map_id);
+  void ClearActiveMapResetState(unsigned long int map_id);
+  void FinishActiveMapReset(unsigned long int map_id);
 
   /**
    * @brief Publishes a local-mapping reset request.
@@ -164,6 +208,13 @@ protected:
   KeyFrameSubscriber *dslam_kf_subscriber_;
 
 private:
+  void ReleaseStateOperation(bool tracking);
+  void ReleaseActiveMapReset(std::uint64_t epoch);
+  void WaitForResetAcknowledgements(unsigned long int map_id,
+                                    std::uint64_t epoch,
+                                    std::uint8_t phase,
+                                    const std::set<unsigned int> &workers);
+
   std::string save_path_;
   std::string result_filename_;
 
@@ -233,7 +284,9 @@ private:
    * @param msg Received active-Map reset request.
    */
   void GrabResetActiveMap(
-      const orbslam3_interfaces::msg::Int64::SharedPtr msg);
+      const orbslam3_interfaces::msg::ResetActiveMap::SharedPtr msg);
+  void GrabResetActiveMapAck(
+      const orbslam3_interfaces::msg::ResetActiveMapAck::SharedPtr msg);
 
   /**
    * @brief Registers a worker announced on the worker topic.
@@ -285,8 +338,10 @@ private:
       lm_active_publisher_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr
       lm_reset_requested_publisher_;
-  rclcpp::Publisher<orbslam3_interfaces::msg::Int64>::SharedPtr
+  rclcpp::Publisher<orbslam3_interfaces::msg::ResetActiveMap>::SharedPtr
       sys_reset_active_map_publisher_;
+  rclcpp::Publisher<orbslam3_interfaces::msg::ResetActiveMapAck>::SharedPtr
+      sys_reset_active_map_ack_publisher_;
 
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr end_publisher_;
   rclcpp::Publisher<orbslam3_interfaces::msg::Bool>::SharedPtr
@@ -315,13 +370,45 @@ private:
       lm_active_subscriber_;
   rclcpp::Subscription<orbslam3_interfaces::msg::Bool>::SharedPtr
       lm_interrupt_ba_subscriber_;
-  rclcpp::Subscription<orbslam3_interfaces::msg::Int64>::SharedPtr
+  rclcpp::Subscription<orbslam3_interfaces::msg::ResetActiveMap>::SharedPtr
       system_reset_active_map_subscriber_;
+  rclcpp::Subscription<orbslam3_interfaces::msg::ResetActiveMapAck>::SharedPtr
+      system_reset_active_map_ack_subscriber_;
 
   rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr worker_subscriber_;
+  rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr rl_ready_publisher_;
+  rclcpp::TimerBase::SharedPtr rl_ready_timer_;
+  rclcpp::Publisher<orbslam3_interfaces::msg::RlWorkerStatus>::SharedPtr
+      rl_worker_status_publisher_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr
+      rl_worker_probe_subscriber_;
+  rclcpp::TimerBase::SharedPtr rl_worker_status_timer_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr end_subscriber_;
   rclcpp::Subscription<orbslam3_interfaces::msg::Bool>::SharedPtr
       stop_lm_subscriber_;
+
+  std::mutex state_mutex_;
+  std::condition_variable state_condition_;
+  std::uint64_t reset_epoch_ = 0;
+  std::uint64_t pending_reset_epoch_ = 0;
+  unsigned long int pending_reset_map_id_ = 0;
+  std::size_t active_state_operations_ = 0;
+  bool reset_in_progress_ = false;
+  bool reset_is_remote_ = false;
+  bool remote_reset_ready_ = false;
+  bool remote_reset_core_started_ = false;
+  std::thread::id remote_reset_thread_;
+  std::thread::id reset_replay_thread_;
+  std::thread::id tracking_thread_;
+  bool tracking_suspended_for_reset_ = false;
+  std::deque<std::function<void()>> deferred_state_messages_;
+  std::set<unsigned int> reset_expected_workers_;
+
+  std::mutex reset_ack_mutex_;
+  std::condition_variable reset_ack_condition_;
+  std::uint64_t reset_ack_epoch_ = 0;
+  std::uint8_t reset_ack_phase_ = 0;
+  std::set<unsigned int> reset_ack_modules_;
 
   // Omnettpp related
   rclcpp::Publisher<omnetpp_interfaces::msg::SchedulerMsg>::SharedPtr

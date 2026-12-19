@@ -1383,24 +1383,21 @@ void LocalMapping::RequestReset()
 
 void LocalMapping::RequestResetActiveMap(Map* pMap)
 {
-    {
-        unique_lock<mutex> lock(mMutexReset);
-        cout << "LM: Active map reset recieved" << endl;
-        mbResetRequestedActiveMap = true;
-        mpMapToReset = pMap;
-    }
-    cout << "LM: Active map reset, waiting..." << endl;
+    unique_lock<mutex> lock(mMutexReset);
+    mResetCondition.wait(lock, [this] {
+        return !mbActiveMapResetInProgress && !mbActiveMapResetHoldingWorker;
+    });
+    mbActiveMapResetInProgress = true;
+    mbResetRequestedActiveMap = true;
+    mpMapToReset = pMap;
+    mResetCondition.wait(lock, [this] { return !mbResetRequestedActiveMap; });
+}
 
-    while(1)
-    {
-        {
-            unique_lock<mutex> lock2(mMutexReset);
-            if(!mbResetRequestedActiveMap)
-                break;
-        }
-        usleep(3000);
-    }
-    cout << "LM: Active map reset, Done!!!" << endl;
+void LocalMapping::FinishResetActiveMap()
+{
+    unique_lock<mutex> lock(mMutexReset);
+    mbActiveMapResetInProgress = false;
+    mResetCondition.notify_all();
 }
 
 void LocalMapping::ResetIfRequested()
@@ -1414,7 +1411,10 @@ void LocalMapping::ResetIfRequested()
 
             msLastMUStart = std::chrono::high_resolution_clock::now();
             cout << "LM: Reseting Atlas in Local Mapping..." << endl;
-            mlNewKeyFrames.clear();
+            {
+                unique_lock<mutex> queue_lock(mMutexNewKFs);
+                mlNewKeyFrames.clear();
+            }
             mlpRecentAddedMapPoints.clear();
             mbResetRequested = false;
             mbResetRequestedActiveMap = false;
@@ -1435,7 +1435,10 @@ void LocalMapping::ResetIfRequested()
         if(mbResetRequestedActiveMap) {
             executed_reset = true;
             cout << "LM: Reseting current map in Local Mapping..." << endl;
-            mlNewKeyFrames.clear();
+            {
+                unique_lock<mutex> queue_lock(mMutexNewKFs);
+                mlNewKeyFrames.clear();
+            }
             mlpRecentAddedMapPoints.clear();
 
             // Inertial parameters
@@ -1447,6 +1450,16 @@ void LocalMapping::ResetIfRequested()
             mbResetRequested = false;
             mbResetRequestedActiveMap = false;
             cout << "LM: End reseting Local Mapping..." << endl;
+        }
+        if (executed_reset)
+        {
+            mpCurrentKeyFrame = nullptr;
+            mbKFsAfterMapUpdate = false;
+            mbActiveMapResetHoldingWorker = mbActiveMapResetInProgress;
+            mResetCondition.notify_all();
+            mResetCondition.wait(lock, [this] { return !mbActiveMapResetInProgress; });
+            mbActiveMapResetHoldingWorker = false;
+            mResetCondition.notify_all();
         }
     }
     if(executed_reset)

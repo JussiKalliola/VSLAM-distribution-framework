@@ -2,6 +2,7 @@
 
 #include "../slam/slam-wrapper-node.hpp"
 #include <chrono>
+#include <stdexcept>
 
 Observer::Observer(MapHandler *dslam_map_handler,
                    KeyFramePublisher *dslam_kf_publisher,
@@ -9,6 +10,8 @@ Observer::Observer(MapHandler *dslam_map_handler,
     : time_since_reset_(0.0), current_max_mp_id_(0), is_map_up_to_date_(true),
       is_reference_kf_updated_(true), update_reference_kf_id_(-1),
       orb_slam_last_kf_(nullptr), last_kf_id_(0) {
+  const char *rl_enabled = std::getenv("DSLAM_RL_FRAME_ACK");
+  is_rl_playback_ = rl_enabled && std::string(rl_enabled) == "1";
   // Map the system ID to its configured task module.
   char *system_id = std::getenv("SLAM_SYSTEM_ID");
 
@@ -515,6 +518,11 @@ bool Observer::CheckIfWorkerExists(const unsigned int target_module_id) {
   return worker_nodes_.count(target_module_id);
 }
 
+std::set<unsigned int> Observer::GetRegisteredWorkers() {
+  unique_lock<std::mutex> lock(worker_mutex_);
+  return worker_nodes_;
+}
+
 // Expose queue counts and the node clock through the ORB-SLAM3 interface.
 int Observer::KeyFramesInQueue() {
   return dslam_kf_publisher_->KeyFramesInQueue();
@@ -539,8 +547,33 @@ void Observer::OnNewMapPoint(ORB_SLAM3::MapPoint *orb_slam_mp) {
 }
 
 void Observer::OnActiveMapReset(unsigned long int map_id) {
-  if (GetWorkerNumber() > 1 && dslam_node_)
-    dslam_node_->publishResetActiveMap(map_id);
+  // Tracking's reset hooks publish the coordinated reset after map clearing.
+  static_cast<void>(map_id);
+}
+
+void Observer::BeforeActiveMapReset(unsigned long int map_id) {
+  if (dslam_node_)
+    dslam_node_->BeginActiveMapReset(map_id);
+}
+
+void Observer::OnActiveMapResetQuiesced(unsigned long int map_id) {
+  if (dslam_node_)
+    dslam_node_->ClearActiveMapResetState(map_id);
+}
+
+void Observer::AfterActiveMapReset(unsigned long int map_id) {
+  if (dslam_node_)
+    dslam_node_->FinishActiveMapReset(map_id);
+}
+
+bool Observer::IsWorkerLossSimulationEnabled() const {
+  return !is_rl_playback_;
+}
+
+void Observer::RequireLocalHandoffFallback() const {
+  if (is_rl_playback_) {
+    throw std::runtime_error("RL handoff requires the remote worker");
+  }
 }
 
 void Observer::OnLMResetRequested() {
@@ -605,6 +638,7 @@ void Observer::OnKeyframeAdded(ORB_SLAM3::KeyFrame *orb_slam_kf,
       }
     } else {
       // Target a local processing module when no remote worker is registered.
+      RequireLocalHandoffFallback();
       if (target_module_id == 2) {
         orb_slam_local_mapping_->InsertKeyFrame(orb_slam_kf);
       } else if (target_module_id == 3) {
@@ -614,6 +648,7 @@ void Observer::OnKeyframeAdded(ORB_SLAM3::KeyFrame *orb_slam_kf,
     }
   } else {
     // Target a local processing module when no remote worker is registered.
+    RequireLocalHandoffFallback();
     orb_slam_loop_closing_->AllowExcution(true);
 
     if (target_module_id == 2)
@@ -649,6 +684,7 @@ void Observer::OnKeyframeAdded(ORB_SLAM3::KeyFrame *orb_slam_kf) {
       }
     } else {
       // Deliver directly when the target worker is not connected.
+      RequireLocalHandoffFallback();
       if (target_module_id == 2) {
         orb_slam_local_mapping_->InsertKeyFrame(orb_slam_kf);
       } else if (target_module_id == 3) {
@@ -657,6 +693,7 @@ void Observer::OnKeyframeAdded(ORB_SLAM3::KeyFrame *orb_slam_kf) {
       }
     }
   } else {
+    RequireLocalHandoffFallback();
     orb_slam_loop_closing_->AllowExcution(true);
 
     if (target_module_id == 2)

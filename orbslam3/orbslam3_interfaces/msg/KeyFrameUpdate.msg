@@ -10,6 +10,7 @@ std_msgs/Header header
 bool mb_process_data
 
 string system_id
+uint64 reset_epoch
 
 uint16 mn_target # 0=nowhere, 1=tracking, 2=LM, 3=LC
 uint16 from_module_id # 0=idle, 1=tracking, 2=LM, 3=LC

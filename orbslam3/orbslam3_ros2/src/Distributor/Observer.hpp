@@ -418,6 +418,11 @@ public:
    * @param map_id ID of the active Map.
    */
   void OnActiveMapReset(unsigned long int map_id) override;
+  void BeforeActiveMapReset(unsigned long int map_id) override;
+  void OnActiveMapResetQuiesced(unsigned long int map_id) override;
+  void AfterActiveMapReset(unsigned long int map_id) override;
+  bool IsWorkerLossSimulationEnabled() const override;
+  void RequireLocalHandoffFallback() const;
 
   /**
    * @brief Publishes whether local mapping is busy.
@@ -502,6 +507,7 @@ public:
    * @brief Gets the number of registered workers.
    */
   int GetWorkerNumber() override;
+  std::set<unsigned int> GetRegisteredWorkers();
 
   /**
    * @brief Removes a worker module ID.
@@ -509,7 +515,6 @@ public:
    */
   void RemoveWorker(unsigned int worker_module_id) override;
 
-protected:
   /**
    * @brief Checks whether a target worker is registered.
    * @param target_module_id Target worker module ID.
@@ -517,6 +522,8 @@ protected:
    */
   bool CheckIfWorkerExists(const unsigned int target_module_id);
 
+protected:
+  bool is_rl_playback_ = false;
   // Registered worker modules.
   std::set<unsigned int> worker_nodes_;
   std::mutex worker_mutex_;

@@ -1,6 +1,7 @@
 std_msgs/Header header
 
 string system_id
+uint64 reset_epoch
 string omnet_id
 
 bool mb_process_data

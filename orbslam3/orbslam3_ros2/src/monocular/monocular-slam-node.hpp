@@ -4,6 +4,7 @@
 #include "rosgraph_msgs/msg/clock.hpp"
 #include "sensor_msgs/msg/image.hpp"
 #include "std_msgs/msg/int32.hpp"
+#include "orbslam3_interfaces/msg/rl_frame_result.hpp"
 
 #include "rclcpp/serialization.hpp"
 #include "rosbag2_transport/reader_writer_factory.hpp"
@@ -63,6 +64,8 @@ private:
   cv_bridge::CvImagePtr m_cvImPtr;
 
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr m_image_subscriber;
+  rclcpp::Publisher<orbslam3_interfaces::msg::RlFrameResult>::SharedPtr
+      rl_frame_result_publisher_;
 
   rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr worker_subscriber_;
 
